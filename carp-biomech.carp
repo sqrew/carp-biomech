@@ -1,0 +1,18 @@
+;; =============================================================================
+;; carp-biomech / carp-biomech.carp
+;; Umbrella Module for `carp-biomech` (loads `../carp-math/transform.carp`):
+;;   1. `tegotae_cpg.carp`    — Owaki *Tegotae* Load-Entrained CPGs & Allometric Cadence
+;;   2. `darboux_frame.carp`  — `C^1` Darboux Frame, `S^2` Antipodal Roll & Setal Suction
+;;   3. `articulated_ik.carp` — Z-Leg IK, Anywhere-Foot, Worm Ratchet, Phoresy & CoM Projection
+;;   4. `mechanobio.carp`     — Wolff's Law Bone Calcification & Davis's Law Hypertrophy
+;;   5. `ego_field.carp`      — Hysteresis 3D Ego-Lattice & 4-Subsample SDF Diffusion
+;;   6. `biomech_wgsl.carp`   — Composable Dawn/Tint-Strict WGSL Biomechanics Generators
+;; =============================================================================
+
+(load-once "../carp-math/transform.carp")
+(load-once "tegotae_cpg.carp")
+(load-once "darboux_frame.carp")
+(load-once "articulated_ik.carp")
+(load-once "mechanobio.carp")
+(load-once "ego_field.carp")
+(load-once "biomech_wgsl.carp")

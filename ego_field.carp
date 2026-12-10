@@ -1,0 +1,202 @@
+;; =============================================================================
+;; carp-biomech / ego_field.carp
+;; Hysteresis-Snapped Integer-Sliding 3D Ego-Lattice (`EgoField3D`):
+;;   - `step-lattice-ijk`: `0.72 * vox_size` hysteresis anchor snapping => ZERO
+;;     resampling blur on sub-voxel motion & exact integer shifts on large motion!
+;;   - 4-Sub-Sample SDF Face-Occluded Surface-Hugging 3D Scalar Diffusion
+;;     (`face-conductance` & `diffuse-step!`) => 100% zero leakage through thin
+;;     solid walls while flowing naturally through open doorways & down pillars!
+;; =============================================================================
+
+(load-once "darboux_frame.carp")
+
+(deftype EgoField3D [
+  grid-n     Int
+  vox-size   Double
+  anchor-ijk (Vector3 Double) ;; Integer-valued lattice center in voxel coordinates
+  scent      (Array Double)
+  scent-prev (Array Double)
+  visit      (Array Double)
+])
+
+(defmodule EgoField3D
+  (defn new [grid-n vox-size init-ego-pos]
+    (let [gn    (if (>= grid-n 4) grid-n 16)
+          cells (* (* gn gn) gn)
+          vs    (if (> vox-size 0.05) vox-size 1.0)
+          ax    (Double.from-int (Double.round (/ @(Vector3.x init-ego-pos) vs)))
+          ay    (Double.from-int (Double.round (/ @(Vector3.y init-ego-pos) vs)))
+          az    (Double.from-int (Double.round (/ @(Vector3.z init-ego-pos) vs)))
+          z     0.0]
+      (EgoField3D.init
+        gn vs (Vector3.init ax ay az)
+        (Array.replicate cells &z)
+        (Array.replicate cells &z)
+        (Array.replicate cells &z))))
+
+  (defn idx3 [field ix iy iz]
+    (let [gn @(EgoField3D.grid-n field)
+          cx (Int.clamp 0 (- gn 1) ix)
+          cy (Int.clamp 0 (- gn 1) iy)
+          cz (Int.clamp 0 (- gn 1) iz)]
+      (+ (* (+ (* cz gn) cy) gn) cx)))
+
+  (defn origin-world [field]
+    (let [gn-half (* 0.5 (Double.from-int @(EgoField3D.grid-n field)))
+          vs      @(EgoField3D.vox-size field)
+          anc     (EgoField3D.anchor-ijk field)]
+      (Vector3.init
+        (* (- @(Vector3.x anc) gn-half) vs)
+        (* (- @(Vector3.y anc) gn-half) vs)
+        (* (- @(Vector3.z anc) gn-half) vs))))
+
+  (defn cell-world-pos [field ix iy iz]
+    (let [orig (origin-world field)
+          vs   @(EgoField3D.vox-size field)]
+      (Vector3.init
+        (+ @(Vector3.x &orig) (* (+ (Double.from-int ix) 0.5) vs))
+        (+ @(Vector3.y &orig) (* (+ (Double.from-int iy) 0.5) vs))
+        (+ @(Vector3.z &orig) (* (+ (Double.from-int iz) 0.5) vs)))))
+
+  (defn get-scent [field ix iy iz]
+    @(Array.unsafe-nth (EgoField3D.scent field) (idx3 field ix iy iz)))
+
+  (defn set-scent! [field ix iy iz val]
+    (let [i (idx3 field ix iy iz)]
+      (do
+        (Array.aset! (EgoField3D.scent field) i val)
+        (Array.aset! (EgoField3D.scent-prev field) i val))))
+
+  ;; Hysteresis-stabilized integer lattice anchor (`shaders_cortex.carp` L65-70):
+  ;; Only snaps an axis when `|ego_pos - prev_ijk * vox_size| > 0.72 * vox_size`!
+  (defn step-lattice-ijk [ego-pos prev-ijk vox-size]
+    (let [thr (* 0.72 vox-size)
+          px  @(Vector3.x prev-ijk)
+          py  @(Vector3.y prev-ijk)
+          pz  @(Vector3.z prev-ijk)
+          ex  @(Vector3.x ego-pos)
+          ey  @(Vector3.y ego-pos)
+          ez  @(Vector3.z ego-pos)
+          tx  (Double.from-int (Double.round (/ ex vox-size)))
+          ty  (Double.from-int (Double.round (/ ey vox-size)))
+          tz  (Double.from-int (Double.round (/ ez vox-size)))
+          nx  (if (> (Double.abs (- ex (* px vox-size))) thr) tx px)
+          ny  (if (> (Double.abs (- ey (* py vox-size))) thr) ty py)
+          nz  (if (> (Double.abs (- ez (* pz vox-size))) thr) tz pz)]
+      (Vector3.init nx ny nz)))
+
+  ;; Updates lattice anchor and shifts `scent` & `visit` by exact integer indices `(dx, dy, dz)`
+  ;; with ZERO interpolation blur! Returns `true` if the integer lattice shifted.
+  (defn update-anchor! [field ego-pos]
+    (let [vs      @(EgoField3D.vox-size field)
+          gn      @(EgoField3D.grid-n field)
+          old-anc @(EgoField3D.anchor-ijk field)
+          new-anc (step-lattice-ijk ego-pos &old-anc vs)
+          dx      (Double.round (- @(Vector3.x &new-anc) @(Vector3.x &old-anc)))
+          dy      (Double.round (- @(Vector3.y &new-anc) @(Vector3.y &old-anc)))
+          dz      (Double.round (- @(Vector3.z &new-anc) @(Vector3.z &old-anc)))]
+      (if (and (= dx 0) (and (= dy 0) (= dz 0)))
+        false
+        (let [sc  (EgoField3D.scent field)
+              scp (EgoField3D.scent-prev field)
+              vis (EgoField3D.visit field)
+              vcp (Array.copy vis)]
+          (do
+            (for [i 0 (Array.length sc)]
+              (Array.aset! scp i @(Array.unsafe-nth sc i)))
+            (EgoField3D.set-anchor-ijk! field new-anc)
+            (for [iz 0 gn]
+              (for [iy 0 gn]
+                (for [ix 0 gn]
+                  (let [sx  (+ ix dx)
+                        sy  (+ iy dy)
+                        sz  (+ iz dz)
+                        dst (idx3 field ix iy iz)
+                        inb (and (>= sx 0) (and (< sx gn)
+                                 (and (>= sy 0) (and (< sy gn)
+                                      (and (>= sz 0) (< sz gn))))))]
+                    (if inb
+                      (let [src (idx3 field sx sy sz)]
+                        (do
+                          (Array.aset! sc  dst @(Array.unsafe-nth scp src))
+                          (Array.aset! vis dst @(Array.unsafe-nth &vcp src))))
+                      (do
+                        (Array.aset! sc  dst 0.0)
+                        (Array.aset! vis dst 0.0)))))))
+            (for [i 0 (Array.length sc)]
+              (Array.aset! scp i @(Array.unsafe-nth sc i)))
+            true)))))
+
+  ;; 4-Sub-Sample 3D SDF Face Conductance (`shaders_cortex.carp` L87-91):
+  ;; Evaluates `sdf-fn` at `t = 0.20, 0.40, 0.60, 0.80` along `a -> b` and applies
+  ;; `smoothstep(-0.04, 0.14, min_d)` => exact `0.0` conductance across solid walls/slabs!
+  (defn face-conductance [sdf-fn a b]
+    (let [p1 (Vector3.add &(Vector3.mul a 0.80) &(Vector3.mul b 0.20))
+          p2 (Vector3.add &(Vector3.mul a 0.60) &(Vector3.mul b 0.40))
+          p3 (Vector3.add &(Vector3.mul a 0.40) &(Vector3.mul b 0.60))
+          p4 (Vector3.add &(Vector3.mul a 0.20) &(Vector3.mul b 0.80))
+          d1 (~sdf-fn &p1)
+          d2 (~sdf-fn &p2)
+          d3 (~sdf-fn &p3)
+          d4 (~sdf-fn &p4)
+          m1 (if (< d1 d2) d1 d2)
+          m2 (if (< d3 d4) d3 d4)
+          dm (if (< m1 m2) m1 m2)]
+      (TegotaeCpg.smoothstep-d -0.04 0.14 dm)))
+
+  (defn- prev-clamped-or-zero [field ix iy iz]
+    (let [gn @(EgoField3D.grid-n field)]
+      (if (or (< ix 0) (or (>= ix gn) (or (< iy 0) (or (>= iy gn) (or (< iz 0) (>= iz gn))))))
+        0.0
+        @(Array.unsafe-nth (EgoField3D.scent-prev field) (idx3 field ix iy iz)))))
+
+  ;; Runs one race-free 6-neighbor 4-subsample SDF face-occluded 3D diffusion step
+  ;; (`shaders_cortex.carp` L541-572)!
+  (defn diffuse-step! [field sdf-fn decay-air decay-surf]
+    (let [gn   @(EgoField3D.grid-n field)
+          vs   @(EgoField3D.vox-size field)
+          orig (origin-world field)
+          ox   @(Vector3.x &orig)
+          oy   @(Vector3.y &orig)
+          oz   @(Vector3.z &orig)
+          sc   (EgoField3D.scent field)
+          scp  (EgoField3D.scent-prev field)]
+      (do
+        ;; Snapshot previous scent state for race-free update
+        (for [i 0 (Array.length sc)]
+          (Array.aset! scp i @(Array.unsafe-nth sc i)))
+
+        (for [iz 0 gn]
+          (for [iy 0 gn]
+            (for [ix 0 gn]
+              (let [idx   (idx3 field ix iy iz)
+                    p-vox (Vector3.init
+                            (+ ox (* (+ (Double.from-int ix) 0.5) vs))
+                            (+ oy (* (+ (Double.from-int iy) 0.5) vs))
+                            (+ oz (* (+ (Double.from-int iz) 0.5) vs)))
+                    d-sdf (~sdf-fn &p-vox)]
+                (if (<= d-sdf -0.22)
+                  (Array.aset! sc idx 0.0)
+                  (let [s-c   @(Array.unsafe-nth scp idx)
+                        s-px  (prev-clamped-or-zero field (+ ix 1) iy iz)
+                        s-nx  (prev-clamped-or-zero field (- ix 1) iy iz)
+                        s-py  (prev-clamped-or-zero field ix (+ iy 1) iz)
+                        s-ny  (prev-clamped-or-zero field ix (- iy 1) iz)
+                        s-pz  (prev-clamped-or-zero field ix iy (+ iz 1))
+                        s-nz  (prev-clamped-or-zero field ix iy (- iz 1))
+                        ;; Lipschitz free-space shortcut when d_sdf >= 1.25 * vox_size + 0.15
+                        far?  (>= d-sdf (+ (* 0.85 vs) 0.16))
+                        g-px  (if far? 1.0 (face-conductance sdf-fn &p-vox &(Vector3.add &p-vox &(Vector3.init vs 0.0 0.0))))
+                        g-nx  (if far? 1.0 (face-conductance sdf-fn &p-vox &(Vector3.add &p-vox &(Vector3.init (- 0.0 vs) 0.0 0.0))))
+                        g-py  (if far? 1.0 (face-conductance sdf-fn &p-vox &(Vector3.add &p-vox &(Vector3.init 0.0 vs 0.0))))
+                        g-ny  (if far? 1.0 (face-conductance sdf-fn &p-vox &(Vector3.add &p-vox &(Vector3.init 0.0 (- 0.0 vs) 0.0))))
+                        g-pz  (if far? 1.0 (face-conductance sdf-fn &p-vox &(Vector3.add &p-vox &(Vector3.init 0.0 0.0 vs))))
+                        g-nz  (if far? 1.0 (face-conductance sdf-fn &p-vox &(Vector3.add &p-vox &(Vector3.init 0.0 0.0 (- 0.0 vs)))))
+                        flux  (+ (+ (* g-px (- s-px s-c)) (* g-nx (- s-nx s-c)))
+                                 (+ (+ (* g-py (- s-py s-c)) (* g-ny (- s-ny s-c)))
+                                    (+ (* g-pz (- s-pz s-c)) (* g-nz (- s-nz s-c)))))
+                        shell (- 1.0 (TegotaeCpg.smoothstep-d (* 0.25 vs) (* 1.15 vs) d-sdf))
+                        decay (TegotaeCpg.mix-d decay-air decay-surf shell)
+                        s-nxt (TegotaeCpg.clamp-d (* (+ s-c (* 0.145 flux)) decay) 0.0 1.35)]
+                    (Array.aset! sc idx s-nxt))))))))))
+)

@@ -1,0 +1,263 @@
+;; =============================================================================
+;; carp-biomech / articulated_ik.carp
+;; Procedural Articulated Biomechanics & Momentum-Conserving Solvers (`ArticulatedIK`):
+;;   - Chord-aligned 3-segment Z-folded digitigrade leg IK (`solve-z-leg`)
+;;   - Raibert capture-point bipedal balance offset (`raibert-capture-offset`)
+;;   - CoM-relative universal "Anywhere-Foot" stride kinematics
+;;     (`fwd*drive + right*strafe - (up x r_tan)*steer`)
+;;   - Anisotropic ventral-scale worm ratchet friction (`worm-ratchet-step`)
+;;   - Thin-plate patagium wing aerodynamic lift/drag (`patagium-aero-force`)
+;;   - Galilean moving-capsule phoresy surface query (`sd-capsule-h` + bone advection)
+;;   - Exact Center-of-Mass Momentum Projection (`< 1e-14` linear momentum conservation!)
+;; =============================================================================
+
+(load-once "darboux_frame.carp")
+
+(deftype ZLegPose [
+  l1     Double
+  l2     Double
+  l3     Double
+  k1-rel (Vector3 Double) ;; Knee offset relative to hip
+  k2-rel (Vector3 Double) ;; Hock offset relative to hip
+  kp-rel (Vector3 Double) ;; Paw offset relative to hip
+])
+
+(deftype PhoresyCapsule [
+  a   (Vector3 Double)
+  b   (Vector3 Double)
+  ra  Double
+  rb  Double
+  vel (Vector3 Double)
+])
+
+(deftype PhoresyContact [
+  pos     (Vector3 Double)
+  vel     (Vector3 Double)
+  dist    Double
+  grip    Double
+  adhered Bool
+])
+
+(defmodule ArticulatedIK
+  ;; Chord-aligned 3-segment Z-folded digitigrade leg IK (`shaders_common.carp` L935-939 & L1065-1070):
+  ;; Knee bows `+0.17 * L` forward, Hock bows `-0.17 * L` backward, total bone length = `1.38 * L`
+  ;; => zero bone-vs-muscle lockup across the entire stride!
+  (defn solve-z-leg [kp-target limb-fwd limb-right total-len side-sign]
+    (let [l1  (* 0.46 total-len)
+          l2  (* 0.48 total-len)
+          l3  (* 0.44 total-len)
+          bow (Vector3.mul limb-fwd (* 0.17 total-len))
+          lat (Vector3.mul limb-right (* (* side-sign 0.04) total-len))
+          k1  (Vector3.add &(Vector3.add &(Vector3.mul kp-target 0.34) &bow) &lat)
+          k2  (Vector3.add &(Vector3.sub &(Vector3.mul kp-target 0.68) &bow) &lat)]
+      (ZLegPose.init l1 l2 l3 k1 k2 (Vector3.copy kp-target))))
+
+  ;; Raibert capture-point balance reflex for upright bipeds (`shaders_common.carp` L901-905)
+  (defn raibert-capture-offset [chest-pos pelv-pos pelv-vel growth up-stance]
+    (let [lx  (+ (* (- @(Vector3.x chest-pos) @(Vector3.x pelv-pos)) 0.42)
+                 (* @(Vector3.x pelv-vel) 0.075))
+          lz  (+ (* (- @(Vector3.z chest-pos) @(Vector3.z pelv-pos)) 0.42)
+                 (* @(Vector3.z pelv-vel) 0.075))
+          lim (* 0.45 (if (> growth 0.35) growth 0.35))
+          us  (TegotaeCpg.clamp-d up-stance 0.0 1.0)]
+      (Vector3.init (* (TegotaeCpg.clamp-d lx (- 0.0 lim) lim) us)
+                    0.0
+                    (* (TegotaeCpg.clamp-d lz (- 0.0 lim) lim) us))))
+
+  ;; CoM-Relative Universal "Anywhere-Foot" Stride Kinematics (`shaders_sim.carp` L802-812):
+  ;;   u_str = normalize(fwd * drive + right * strafe - (up x r_tan) * (steer * 1.55))
+  ;; Automatically generates differential tank/spider yaw + omnidirectional translation for
+  ;; limbs grafted anywhere on the body (cranial legs, lateral prolegs, tail rudders, dorsal feet)!
+  (defn anywhere-foot-stride-dir [p-anchor p-com basis drive strafe steer]
+    (let [fwd    (DarbouxBasis.fwd basis)
+          right  (DarbouxBasis.right basis)
+          up     (DarbouxBasis.up basis)
+          r-raw  (Vector3.sub p-anchor p-com)
+          r-tan  (Vector3.sub &r-raw &(Vector3.mul up (Vector3.dot &r-raw up)))
+          yaw-t  (Vector3.cross up &r-tan)
+          v-drv  (Vector3.mul fwd drive)
+          v-str  (Vector3.mul right strafe)
+          v-yaw  (Vector3.mul &yaw-t (* steer 1.55))
+          raw-u  (Vector3.sub &(Vector3.add &v-drv &v-str) &v-yaw)]
+      (DarbouxFrame.safe-norm &raw-u fwd)))
+
+  (defn anywhere-foot-offset [p-anchor p-com basis drive strafe steer rest-dir seg-len psi ceiling-above?]
+    (let [up      (DarbouxBasis.up basis)
+          u-str   (anywhere-foot-stride-dir p-anchor p-com basis drive strafe steer)
+          lift-s  (Double.sin psi)
+          reach   (- 0.0 (Double.cos psi))
+          plant-s (if ceiling-above? -1.0 1.0)
+          lift-h  (* (if (> lift-s 0.0) lift-s 0.0) (* 0.44 seg-len))
+          t-rest  (Vector3.mul rest-dir (* 0.72 seg-len))
+          t-strd  (Vector3.mul &u-str (* (* reach 0.62) seg-len))
+          t-norm  (Vector3.mul up (* plant-s (- lift-h (* 0.34 seg-len))))]
+      (Vector3.add &(Vector3.add &t-rest &t-strd) &t-norm)))
+
+  ;; 3D Ventral-Scale Anisotropic Worm Ratchet Friction (`shaders_common.carp` L1351-1369):
+  ;; Cancels lateral keel slip (`0.88 * mu`) and backward slip (`0.96 * mu` when `slip_f < 0`),
+  ;; while gliding forward with minimal `0.02` scale drag + active ventral propulsion!
+  (defn worm-ratchet-step [pos p-old n-surf seg-axis right-fb mu drive growth dt]
+    (let [disp    (Vector3.sub pos p-old)
+          tang    (Vector3.sub &disp &(Vector3.mul n-surf (Vector3.dot &disp n-surf)))
+          fb-t    (DarbouxFrame.tangent-fallback n-surf)
+          ax-tan  (Vector3.sub seg-axis &(Vector3.mul n-surf (Vector3.dot seg-axis n-surf)))
+          seg-fwd (DarbouxFrame.safe-norm &ax-tan &fb-t)
+          lat-raw (Vector3.cross &seg-fwd n-surf)
+          seg-lat (DarbouxFrame.safe-norm &lat-raw right-fb)
+          mu-c    (TegotaeCpg.clamp-d mu 0.0 1.0)
+          slip-f  (Vector3.dot &tang &seg-fwd)
+          slip-l  (Vector3.dot &tang &seg-lat)
+          cor-lat (Vector3.mul &seg-lat (* (* slip-l 0.88) mu-c))
+          cor-fwd (if (< slip-f 0.0)
+                    (Vector3.mul &seg-fwd (* (* slip-f 0.96) mu-c))
+                    (Vector3.mul &seg-fwd (* slip-f 0.02)))
+          prop    (Vector3.mul &seg-fwd (* (* (* 2.45 drive) mu-c) (* dt growth)))]
+      (Vector3.add &(Vector3.sub &(Vector3.sub pos &cor-lat) &cor-fwd) &prop)))
+
+  ;; Thin-Plate Patagium Wing / Hydrofoil Aerodynamic Lift & Drag (`shaders_sim.carp` L708-723)
+  (defn patagium-aero-force [pa pb pc vel-wing vel-body]
+    (let [ab    (Vector3.sub pb pa)
+          ac    (Vector3.sub pc pa)
+          cr    (Vector3.cross &ab &ac)
+          area2 (Vector3.mag &cr)]
+      (if (<= area2 0.001)
+        (Vector3.init 0.0 0.0 0.0)
+        (let [n-wing (Vector3.mul &cr (/ 1.0 area2))
+              v-sum  (Vector3.add vel-wing vel-body)
+              v-air  (Vector3.mul &v-sum -0.5)
+              spd-a  (Vector3.mag &v-air)
+              coeff  (* (* (* 2.15 area2) spd-a) (Vector3.dot &v-air &n-wing))
+              f-raw  (Vector3.mul &n-wing coeff)]
+          (Vector3.init
+            (TegotaeCpg.clamp-d @(Vector3.x &f-raw) -9.0 13.5)
+            (TegotaeCpg.clamp-d @(Vector3.y &f-raw) -9.0 13.5)
+            (TegotaeCpg.clamp-d @(Vector3.z &f-raw) -9.0 13.5))))))
+
+  ;; Exact tapered capsule signed distance + segment parameter `h in [0, 1]` (`shaders_common.carp` L133-139)
+  (defn sd-capsule-h [p a b ra rb]
+    (let [ba   (Vector3.sub b a)
+          pa   (Vector3.sub p a)
+          baba (let [d2 (Vector3.dot &ba &ba)] (if (> d2 0.000001) d2 0.000001))
+          h    (TegotaeCpg.clamp-d (/ (Vector3.dot &pa &ba) baba) 0.0 1.0)
+          r    (TegotaeCpg.mix-d ra rb h)
+          proj (Vector3.sub &pa &(Vector3.mul &ba h))]
+      [(- (Vector3.mag &proj) r) h]))
+
+  ;; Galilean Moving-Capsule Phoresy Surface Query & Bone-Velocity Advection (`shaders_sim.carp` L5396-5430):
+  ;; Smaller climbers adhere to moving host capsules and ride their Galilean velocity `best_vc * dt * grip_k`!
+  (defn advect-phoresy-node [p vel capsules node-rad climber-growth dt]
+    (let [n-cap   (Array.length capsules)
+          best-d  1000000.0
+          best-q  (Vector3.copy p)
+          best-vc (Vector3.init 0.0 0.0 0.0)]
+      (do
+        (for [i 0 n-cap]
+          (let [cap (Array.unsafe-nth capsules i)
+                ca  (PhoresyCapsule.a cap)
+                cb  (PhoresyCapsule.b cap)
+                ch  (sd-capsule-h p ca cb @(PhoresyCapsule.ra cap) @(PhoresyCapsule.rb cap))
+                dc  @(Array.unsafe-nth &ch 0)
+                hc  @(Array.unsafe-nth &ch 1)]
+            (when (< dc best-d)
+              (do
+                (set! best-d dc)
+                (set! best-q (Vector3.add &(Vector3.mul ca (- 1.0 hc)) &(Vector3.mul cb hc)))
+                (set! best-vc @(PhoresyCapsule.vel cap))))))
+
+        (let [adh-r (+ node-rad (* 0.30 climber-growth))]
+          (if (>= best-d adh-r)
+            (PhoresyContact.init (Vector3.copy p) (Vector3.copy vel) best-d 0.0 false)
+            (let [up-fb   (Vector3.init 0.0 1.0 0.0)
+                  diff-q  (Vector3.sub p &best-q)
+                  nc      (DarbouxFrame.safe-norm &diff-q &up-fb)
+                  p1      (if (< best-d node-rad)
+                            (let [pen (let [d (- node-rad best-d)] (if (< d 0.18) d 0.18))]
+                              (Vector3.add p &(Vector3.mul &nc pen)))
+                            (Vector3.copy p))
+                  grip-k  (- 1.0 (TegotaeCpg.smoothstep-d (* node-rad 0.90) adh-r best-d))
+                  ;; Galilean moving-bone advection!
+                  p2      (Vector3.add &p1 &(Vector3.mul &best-vc (* dt grip-k)))
+                  gap-err (let [g (- best-d (* node-rad 0.96))] (if (> g 0.0) g 0.0))
+                  pull    (let [pl (* (* gap-err 0.45) grip-k)] (if (< pl 0.045) pl 0.045))
+                  p3      (Vector3.sub &p2 &(Vector3.mul &nc pull))
+                  v-grav  (Vector3.init @(Vector3.x vel)
+                                        (+ @(Vector3.y vel) (* (* 9.81 dt) grip-k))
+                                        @(Vector3.z vel))
+                  mix-t   (* 0.28 grip-k)
+                  v-out   (Vector3.init
+                            (TegotaeCpg.mix-d @(Vector3.x &v-grav) @(Vector3.x &best-vc) mix-t)
+                            (TegotaeCpg.mix-d @(Vector3.y &v-grav) @(Vector3.y &best-vc) mix-t)
+                            (TegotaeCpg.mix-d @(Vector3.z &v-grav) @(Vector3.z &best-vc) mix-t))]
+              (PhoresyContact.init p3 v-out best-d grip-k true)))))))
+
+  ;; Computes exact mass-weighted Center of Mass `sum(m_i * p_i) / sum(m_i)`
+  (defn center-of-mass [positions masses]
+    (let [n     (Array.length positions)
+          m-tot 0.0
+          acc   (Vector3.init 0.0 0.0 0.0)]
+      (do
+        (for [i 0 n]
+          (let [mi @(Array.unsafe-nth masses i)]
+            (when (> mi 0.0)
+              (do
+                (set! m-tot (+ m-tot mi))
+                (set! acc (Vector3.add &acc &(Vector3.mul (Array.unsafe-nth positions i) mi)))))))
+        (if (> m-tot 0.000000001)
+          (Vector3.mul &acc (/ 1.0 m-tot))
+          acc))))
+
+  ;; Computes exact total linear momentum `P = sum_i m_i * v_i`
+  (defn total-linear-momentum [vels masses]
+    (let [n   (Array.length vels)
+          acc (Vector3.init 0.0 0.0 0.0)]
+      (do
+        (for [i 0 n]
+          (let [mi @(Array.unsafe-nth masses i)]
+            (when (> mi 0.0)
+              (set! acc (Vector3.add &acc &(Vector3.mul (Array.unsafe-nth vels i) mi))))))
+        acc)))
+
+  ;; Exact Center-of-Mass Position Projection (`shaders_common.carp` L1578-1600):
+  ;; Eliminates reactionless internal constraint drift (`pos_post[i] -= com_fix`)!
+  (defn project-com-positions! [pos-anc pos-post masses has-contact? max-contact-imp-y]
+    (let [n     (Array.length pos-post)
+          m-tot 0.0]
+      (do
+        (for [i 0 n]
+          (let [mi @(Array.unsafe-nth masses i)]
+            (when (> mi 0.0) (set! m-tot (+ m-tot mi)))))
+        (when (> m-tot 0.000000001)
+          (let [com-anc  (center-of-mass pos-anc  masses)
+                com-post (center-of-mass pos-post masses)
+                d-com    (Vector3.sub &com-post &com-anc)
+                max-dy   (let [dy (/ max-contact-imp-y m-tot)] (if (> dy 0.0) dy 0.0))
+                com-fix  (if (not has-contact?)
+                           d-com
+                           (if (> @(Vector3.y &d-com) max-dy)
+                             (Vector3.init 0.0 (- @(Vector3.y &d-com) max-dy) 0.0)
+                             (Vector3.init 0.0 0.0 0.0)))]
+            (when (> (Vector3.dot &com-fix &com-fix) 0.0)
+              (for [i 0 n]
+                (when (> @(Array.unsafe-nth masses i) 0.0)
+                  (let [pi (Array.unsafe-nth pos-post i)]
+                    (Array.aset! pos-post i (Vector3.sub pi &com-fix)))))))))))
+
+  ;; Exact Center-of-Mass Linear Momentum Projection on Velocities:
+  ;; Subtracts `(P_post - P_pre) / M_tot` from every massed node so internal forces/constraints
+  ;; conserve exact total linear momentum `P` to machine precision (`< 1e-14`)!
+  (defn project-com-momentum! [vel-pre vel-post masses]
+    (let [n     (Array.length vel-post)
+          m-tot 0.0]
+      (do
+        (for [i 0 n]
+          (let [mi @(Array.unsafe-nth masses i)]
+            (when (> mi 0.0) (set! m-tot (+ m-tot mi)))))
+        (when (> m-tot 0.000000001)
+          (let [p-pre  (total-linear-momentum vel-pre  masses)
+                p-post (total-linear-momentum vel-post masses)
+                dv-com (Vector3.mul &(Vector3.sub &p-post &p-pre) (/ 1.0 m-tot))]
+            (for [i 0 n]
+              (when (> @(Array.unsafe-nth masses i) 0.0)
+                (let [vi (Array.unsafe-nth vel-post i)]
+                  (Array.aset! vel-post i (Vector3.sub vi &dv-com))))))))))
+)
