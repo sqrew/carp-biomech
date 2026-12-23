@@ -1,50 +1,56 @@
 ;; =============================================================================
 ;; carp-biomech / mechanobio.carp
-;; Mechanobiology Remodeling Laws (`Mechanobio`):
-;;   - Wolff's Law compressive cortical bone calcification & disuse resorption
-;;     (+ Galileo square-cube gravitational pillar-bone floor on giants!)
-;;   - Davis's Law mechanical-work skeletal muscle hypertrophy & atrophy
-;;   - Maps live tissue density/grade to physical XPBD constraint compliance!
+;; Generalized Load-Driven Structural Stiffness & Actuator Capacity Adaptation
+;; (`StructuralAdapt`):
+;;   - Square-cube / self-weight minimum structural capacity floor (`scale-capacity-floor`)
+;;   - Axial/compressive load-driven structural stiffness reinforcement & unloading
+;;     relaxation (`adapt-stiffness-step`)
+;;   - Mechanical-work-driven actuator capacity adaptation & idle decay (`adapt-actuator-step`)
+;;   - Maps normalized structural & actuator capacity grades `[0..1]` to physical
+;;     XPBD constraint compliance `alpha` (`structural-compliance`, `actuator-compliance`)
 ;; =============================================================================
 
 (load-once "tegotae_cpg.carp")
 
-(defmodule Mechanobio
-  ;; Allometric minimum cortical bone density floor (`0.18` on small fauna -> `0.78` on giants)
-  (defn allometric-bone-floor [stature-growth]
-    (TegotaeCpg.mix-d 0.18 0.78 (TegotaeCpg.smoothstep-d 1.6 4.2 stature-growth)))
+(defmodule StructuralAdapt
+  ;; Scale-dependent minimum structural capacity floor (`min_flr` at small scale -> `max_flr` at large scale)
+  (defn scale-capacity-floor-cfg [length-scale min-flr max-flr scale-lo scale-hi]
+    (LoadOscBank.mix-d min-flr max-flr (LoadOscBank.smoothstep-d scale-lo scale-hi length-scale)))
 
-  ;; Wolff's Law cortical bone remodeling step (`shaders_sim.carp` L5544-5560):
-  ;; Increases bone density `[bone_floor .. 1.0]` under compressive strain & giant gravity load;
-  ;; resorbs gently (`0.015 * dt`) during prolonged unloading/microgravity!
-  (defn wolff-step [bone-density compressive-strain wolff-rate stature-growth dt]
-    (let [flr     (allometric-bone-floor stature-growth)
-          resorb  (* 0.015 dt)
-          grav-ld (* (if (> stature-growth 1.25) (- stature-growth 1.25) 0.0) (* 0.008 dt))
-          stim    (* (* (if (> compressive-strain 0.0) compressive-strain 0.0) 0.35) wolff-rate)
-          nxt     (- (+ (+ bone-density stim) grav-ld) resorb)]
-      (TegotaeCpg.clamp-d nxt flr 1.0)))
+  (defn scale-capacity-floor [length-scale]
+    (scale-capacity-floor-cfg length-scale 0.18 0.78 1.6 4.2))
 
-  ;; Maps cortical bone density `[0..1]` to physical XPBD axial bone compliance `alpha`
-  ;; (`shaders_common.carp` L1108 & L1280: calcified bone -> `>100x` lower compliance / higher stiffness!)
-  (defn bone-compliance [bone-density stature-growth]
-    (let [b       (TegotaeCpg.clamp-d bone-density 0.0 1.0)
-          g-stiff (if (> stature-growth 0.35) stature-growth 0.35)]
-      (/ (TegotaeCpg.mix-d 0.010 0.00007 b) g-stiff)))
+  ;; Load-driven structural stiffness adaptation step:
+  ;; Increases structural stiffness grade `[floor .. 1.0]` under sustained axial/compressive load
+  ;; and self-weight scaling, and relaxes gently (`0.015 * dt`) during prolonged unloading.
+  (defn adapt-stiffness-step [stiffness-grade axial-load adapt-rate length-scale dt]
+    (let [flr     (scale-capacity-floor length-scale)
+          relax   (* 0.015 dt)
+          self-ld (* (if (> length-scale 1.25) (- length-scale 1.25) 0.0) (* 0.008 dt))
+          stim    (* (* (if (> axial-load 0.0) axial-load 0.0) 0.35) adapt-rate)
+          nxt     (- (+ (+ stiffness-grade stim) self-ld) relax)]
+      (LoadOscBank.clamp-d nxt flr 1.0)))
 
-  ;; Davis's Law mechanical-work muscle hypertrophy & disuse atrophy (`shaders_sim.carp` L5561)
-  (defn davis-step [muscle-grade mech-work davis-rate stature-growth dt]
-    (let [flr    (allometric-bone-floor stature-growth)
-          atroph (* 0.012 dt)
-          hypert (* (* (if (> mech-work 0.0) mech-work 0.0) 1.45) davis-rate)
-          nxt    (- (+ muscle-grade hypert) atroph)]
-      (TegotaeCpg.clamp-d nxt flr 1.0)))
+  ;; Maps structural stiffness grade `[0..1]` to physical XPBD axial compliance `alpha`
+  ;; (reinforced structural links achieve `>100x` lower compliance / higher stiffness!)
+  (defn structural-compliance [stiffness-grade length-scale]
+    (let [s       (LoadOscBank.clamp-d stiffness-grade 0.0 1.0)
+          l-stiff (if (> length-scale 0.35) length-scale 0.35)]
+      (/ (LoadOscBank.mix-d 0.010 0.00007 s) l-stiff)))
 
-  ;; Maps muscle grade `[0..1]` & neuromuscular tone `[0..1]` to XPBD actuator compliance
-  (defn muscle-compliance [muscle-grade stature-growth muscle-tone]
-    (let [m       (TegotaeCpg.clamp-d muscle-grade 0.0 1.0)
-          g-stiff (if (> stature-growth 0.35) stature-growth 0.35)
-          tone    (TegotaeCpg.clamp-d muscle-tone 0.0 1.0)
-          t2      (let [s (* tone tone)] (if (> s 0.015) s 0.015))]
-      (/ (/ (TegotaeCpg.mix-d 0.00040 0.00007 m) g-stiff) t2)))
+  ;; Mechanical-work-driven actuator capacity adaptation & idle decay
+  (defn adapt-actuator-step [actuator-grade mech-work adapt-rate length-scale dt]
+    (let [flr   (scale-capacity-floor length-scale)
+          decay (* 0.012 dt)
+          gain  (* (* (if (> mech-work 0.0) mech-work 0.0) 1.45) adapt-rate)
+          nxt   (- (+ actuator-grade gain) decay)]
+      (LoadOscBank.clamp-d nxt flr 1.0)))
+
+  ;; Maps actuator capacity grade `[0..1]` & active drive gain `[0..1]` to XPBD actuator compliance
+  (defn actuator-compliance [actuator-grade length-scale activation-gain]
+    (let [a       (LoadOscBank.clamp-d actuator-grade 0.0 1.0)
+          l-stiff (if (> length-scale 0.35) length-scale 0.35)
+          act     (LoadOscBank.clamp-d activation-gain 0.0 1.0)
+          act2    (let [s (* act act)] (if (> s 0.015) s 0.015))]
+      (/ (/ (LoadOscBank.mix-d 0.00040 0.00007 a) l-stiff) act2)))
 )

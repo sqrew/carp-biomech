@@ -1,23 +1,30 @@
 ;; =============================================================================
 ;; carp-biomech / tegotae_cpg.carp
-;; Owaki *Tegotae* Ground-Reaction Load-Entrained Limb Phase Oscillators +
-;; Froude-Number / Pendulum Allometric Gait Cadence Scaling (`f ~ L^-0.62`)!
+;; Load-Entrained Phase Oscillator Bank (`LoadOscBank`):
+;;   - Local contact-reaction load feedback (`-kappa * N_i * cos(psi_i)`) holding
+;;     loaded actuators in support phase and accelerating early contact touchdown
+;;   - Kuramoto master-clock phase synchronization (`eps * sin((phi + off_i) - psi_i)`)
+;;   - Configurable power-law scale-dependent cadence (`f ~ L^scale_exponent`,
+;;     e.g. `-0.5` Froude pendulum scaling, `-0.62` dynamic scaling, `0.0` invariant)
 ;; =============================================================================
 
 (load-once "../carp-math/transform.carp")
 
-(deftype TegotaeCpg [
-  n-limbs       Int
-  base-freq-hz  Double
-  kappa-load    Double ;; Local ground-reaction stance-holding feedback gain (default 4.25)
-  eps-couple    Double ;; Inter-limb master-clock Kuramoto coupling gain (default 2.85)
-  duty-skew     Double ;; Stance/swing duty-cycle skew in [-0.58, 0.58]
-  phi-master    Double ;; Central spinal phase in [0, 2*pi)
-  psi-limbs     (Array Double)
-  phase-offsets (Array Double)
+(deftype LoadOscBank [
+  n-channels     Int
+  base-freq-hz   Double
+  scale-exponent Double ;; Power-law cadence exponent wrt length-scale (default -0.62)
+  min-freq-scale Double ;; Minimum cadence multiplier (default 0.28)
+  max-freq-scale Double ;; Maximum cadence multiplier (default 1.95)
+  kappa-load     Double ;; Local contact-load phase-holding feedback gain (default 4.25)
+  eps-couple     Double ;; Master-clock Kuramoto coupling gain (default 2.85)
+  duty-skew      Double ;; Support/swing duty-cycle skew in [-0.58, 0.58]
+  phi-master     Double ;; Master reference phase in [0, 2*pi)
+  phases         (Array Double)
+  phase-offsets  (Array Double)
 ])
 
-(defmodule TegotaeCpg
+(defmodule LoadOscBank
   (def pi-val  3.1415926535897932)
   (def tau-val 6.2831853071795864)
 
@@ -38,66 +45,75 @@
     (let [m (Double.mod ang tau-val)]
       (if (< m 0.0) (+ m tau-val) m)))
 
-  ;; Froude-number allometric cadence scale: `f ~ L^-0.62` (`shaders_common.carp` L569-571)
-  ;; `0.35 m` Pygmy Mite -> `~1.92x` rapid skitter; `10 m` Kaiju Colossus -> `~0.28x` slow stride!
-  (defn allometric-freq-scale [stature-growth]
-    (let [g (if (> stature-growth 0.24) stature-growth 0.24)]
-      (clamp-d (Double.pow g -0.62) 0.28 1.95)))
+  ;; Power-law scale-dependent cadence multiplier: `clamp(max(L, 0.05)^exponent, min_sc, max_sc)`
+  (defn scale-cadence-cfg [length-scale exponent min-sc max-sc]
+    (let [l-safe (if (> length-scale 0.05) length-scale 0.05)]
+      (clamp-d (Double.pow l-safe exponent) min-sc max-sc)))
 
-  (defn new [n-limbs base-freq-hz]
-    (let [nl  (if (> n-limbs 1) n-limbs 6)
-          psi (Array.replicate nl &0.0)
-          off (Array.replicate nl &0.0)]
+  (defn scale-cadence [length-scale]
+    (scale-cadence-cfg length-scale -0.62 0.28 1.95))
+
+  (defn new-configured [n-channels base-freq-hz scale-exp kappa eps]
+    (let [nc  (if (> n-channels 1) n-channels 1)
+          phs (Array.replicate nc &0.0)
+          off (Array.replicate nc &0.0)]
       (do
-        ;; Default alternating tripod / trot phase offsets (`0, pi, pi, 0, 0, pi`)
-        (for [l 0 nl]
-          (let [ph (if (= (Int.mod l 2) 0) 0.0 pi-val)]
+        ;; Default alternating anti-phase offsets (`0, pi, 0, pi, ...`)
+        (for [c 0 nc]
+          (let [ph (if (= (Int.mod c 2) 0) 0.0 pi-val)]
             (do
-              (Array.aset! &off l ph)
-              (Array.aset! &psi l ph))))
-        (TegotaeCpg.init nl base-freq-hz 4.25 2.85 0.0 0.0 psi off))))
+              (Array.aset! &off c ph)
+              (Array.aset! &phs c ph))))
+        (LoadOscBank.init nc base-freq-hz scale-exp 0.28 1.95 kappa eps 0.0 0.0 phs off))))
 
-  (defn omega-effective [cpg stature-growth speed-mod]
-    (* (* tau-val @(TegotaeCpg.base-freq-hz cpg))
-       (* (allometric-freq-scale stature-growth)
-          (clamp-d (+ 1.0 (* 0.40 speed-mod)) 0.20 2.00))))
+  (defn new [n-channels base-freq-hz]
+    (new-configured n-channels base-freq-hz -0.62 4.25 2.85))
 
-  ;; Advances master clock + all `n-limbs` Owaki Tegotae oscillators by `dt` given per-limb
-  ;; normalized ground-reaction loads `loads` (`N_l >= 0`)!
-  ;;   d(psi_l)/dt = omega_eff - kappa * N_l * cos(psi_l) + eps * sin((phi + offset_l) - psi_l)
-  ;;   - In late stance (`psi_l in (-pi/2, +pi/2)`, `cos > 0`), heavy load `N_l > 0` arrests
-  ;;     phase progression so a weight-bearing foot refuses to lift into swing (`psi > 0`)!
-  ;;   - In late swing (`cos < 0`), early touchdown `N_l > 0` accelerates straight into stance!
-  (defn step! [cpg loads stature-growth speed-mod dt]
-    (let [nl    @(TegotaeCpg.n-limbs cpg)
-          omega (omega-effective cpg stature-growth speed-mod)
-          kappa @(TegotaeCpg.kappa-load cpg)
-          eps   @(TegotaeCpg.eps-couple cpg)
-          phi1  (wrap-tau (+ @(TegotaeCpg.phi-master cpg) (* omega dt)))
-          psi   (TegotaeCpg.psi-limbs cpg)
-          offs  (TegotaeCpg.phase-offsets cpg)
+  (defn omega-effective [bank length-scale speed-mod]
+    (let [sc (scale-cadence-cfg length-scale
+                                @(LoadOscBank.scale-exponent bank)
+                                @(LoadOscBank.min-freq-scale bank)
+                                @(LoadOscBank.max-freq-scale bank))]
+      (* (* tau-val @(LoadOscBank.base-freq-hz bank))
+         (* sc (clamp-d (+ 1.0 (* 0.40 speed-mod)) 0.20 2.00)))))
+
+  ;; Advances master clock + all `n-channels` load-entrained phase oscillators by `dt`
+  ;; given per-channel normalized reaction loads `loads` (`N_i >= 0`):
+  ;;   d(psi_i)/dt = omega_eff - kappa * N_i * cos(psi_i) + eps * sin((phi + offset_i) - psi_i)
+  ;;   - In late support (`psi_i in (-pi/2, +pi/2)`, `cos > 0`), high reaction load `N_i > 0`
+  ;;     arrests phase progression so a load-bearing actuator holds support instead of lifting!
+  ;;   - In late return/swing (`cos < 0`), early contact `N_i > 0` accelerates entry into support!
+  (defn step! [bank loads length-scale speed-mod dt]
+    (let [nc    @(LoadOscBank.n-channels bank)
+          omega (omega-effective bank length-scale speed-mod)
+          kappa @(LoadOscBank.kappa-load bank)
+          eps   @(LoadOscBank.eps-couple bank)
+          phi1  (wrap-tau (+ @(LoadOscBank.phi-master bank) (* omega dt)))
+          phs   (LoadOscBank.phases bank)
+          offs  (LoadOscBank.phase-offsets bank)
           n-ld  (Array.length loads)]
       (do
-        (TegotaeCpg.set-phi-master! cpg phi1)
-        (for [l 0 nl]
-          (let [cur-p @(Array.unsafe-nth psi l)
-                tgt-p (+ phi1 @(Array.unsafe-nth offs l))
-                n-l   (if (< l n-ld) (clamp-d @(Array.unsafe-nth loads l) 0.0 2.5) 0.0)
-                d-psi (* (+ (- omega (* (* kappa n-l) (Double.cos cur-p)))
+        (LoadOscBank.set-phi-master! bank phi1)
+        (for [c 0 nc]
+          (let [cur-p @(Array.unsafe-nth phs c)
+                tgt-p (+ phi1 @(Array.unsafe-nth offs c))
+                n-c   (if (< c n-ld) (clamp-d @(Array.unsafe-nth loads c) 0.0 2.5) 0.0)
+                d-psi (* (+ (- omega (* (* kappa n-c) (Double.cos cur-p)))
                             (* eps (Double.sin (- tgt-p cur-p))))
                          dt)]
-            (Array.aset! psi l (wrap-tau (+ cur-p d-psi))))))))
+            (Array.aset! phs c (wrap-tau (+ cur-p d-psi))))))))
 
-  ;; Skewed phase `psi + duty_k * sin(psi)` and normalized lift `[-1..1]` (`> 0` = swing, `< 0` = stance!)
-  (defn limb-lift [cpg limb-idx]
-    (let [raw-p @(Array.unsafe-nth (TegotaeCpg.psi-limbs cpg) limb-idx)
-          dk    (clamp-d @(TegotaeCpg.duty-skew cpg) -0.58 0.58)
+  ;; Skewed phase `psi + duty_k * sin(psi)` and normalized clearance/lift `[-1..1]`
+  ;; (`> 0` = return/swing phase, `< 0` = contact/support phase)
+  (defn channel-lift [bank ch-idx]
+    (let [raw-p @(Array.unsafe-nth (LoadOscBank.phases bank) ch-idx)
+          dk    (clamp-d @(LoadOscBank.duty-skew bank) -0.58 0.58)
           p     (+ raw-p (* dk (Double.sin raw-p)))]
       (clamp-d (/ (- (Double.sin p) (* dk 0.55)) (- 1.0 (* (Double.abs dk) 0.35))) -1.0 1.0)))
 
-  (defn limb-reach [cpg limb-idx]
-    (let [raw-p @(Array.unsafe-nth (TegotaeCpg.psi-limbs cpg) limb-idx)
-          dk    (clamp-d @(TegotaeCpg.duty-skew cpg) -0.58 0.58)
+  (defn channel-drive [bank ch-idx]
+    (let [raw-p @(Array.unsafe-nth (LoadOscBank.phases bank) ch-idx)
+          dk    (clamp-d @(LoadOscBank.duty-skew bank) -0.58 0.58)
           p     (+ raw-p (* dk (Double.sin raw-p)))]
       (- 0.0 (Double.cos p))))
 )

@@ -2,45 +2,46 @@
 ;; carp-biomech / biomech_wgsl.carp
 ;; Composable Dawn/Tint-Strict WebGPU (`WGSL`) Functions & Compute Generators
 ;; (`BiomechWGSL`):
-;;   - Owaki *Tegotae* load-entrained CPGs + Froude allometric cadence scaling
-;;   - Darboux `S^2` antipodal roll regularization (`bio_blend_up_antipodal`) &
-;;     setal suction / kick-release laws
-;;   - 3-segment Z-folded leg IK, Raibert capture point, CoM-relative Anywhere-Foot
-;;     stride, worm ratchet friction, patagium wing lift, `bio_sd_capsule_h` phoresy,
-;;     and exact CoM momentum projection
-;;   - Wolff's Law & Davis's Law mechanobiology remodeling
-;;   - Hysteresis-snapped `bio_step_lattice_ijk` + 4-subsample SDF face-occluded
-;;     3D ego-field scalar diffusion!
+;;   - Load-entrained phase oscillator bank (`kin_load_osc_step`) & power-law
+;;     scale cadence (`kin_scale_cadence`)
+;;   - Darboux `S^2` antipodal roll regularization (`kin_blend_up_antipodal`)
+;;   - 3-link folded chain IK, CoM-relative omnidirectional end-effector velocity
+;;     (`kin_effector_stride_dir`), planar foil reaction (`kin_foil_force`),
+;;     `kin_sd_capsule_h` dynamic tether query, and exact CoM projection
+;;   - Load-driven structural stiffness & actuator capacity adaptation
+;;     (`kin_adapt_stiffness`, `kin_adapt_actuator`)
+;;   - Hysteresis-snapped `kin_step_lattice_ijk` + 4-subsample SDF face-occluded
+;;     3D egocentric scalar-field diffusion!
 ;; =============================================================================
 
 (defmodule BiomechWGSL
   (defn biomech-lib-wgsl []
     @"
-const BIO_PI_F  : f32 = 3.14159265;
-const BIO_TAU_F : f32 = 6.28318530;
+const KIN_PI_F  : f32 = 3.14159265;
+const KIN_TAU_F : f32 = 6.28318530;
 
-fn bio_safe_norm(v: vec3<f32>, fb: vec3<f32>) -> vec3<f32> {
+fn kin_safe_norm(v: vec3<f32>, fb: vec3<f32>) -> vec3<f32> {
   let l2 = dot(v, v);
   if (l2 > 1e-8) { return v * inverseSqrt(l2); }
   return fb;
 }
 
-fn bio_allometric_freq_scale(growth: f32) -> f32 {
-  return clamp(pow(max(growth, 0.24), -0.62), 0.28, 1.95);
+fn kin_scale_cadence(length_scale: f32, exponent: f32) -> f32 {
+  return clamp(pow(max(length_scale, 0.05), exponent), 0.28, 1.95);
 }
 
-fn bio_tegotae_step(cur_psi: f32, tgt_psi: f32, omega_eff: f32, n_load: f32, dt: f32) -> f32 {
-  let d_psi = (omega_eff - 4.25 * n_load * cos(cur_psi) + 2.85 * sin(tgt_psi - cur_psi)) * dt;
-  return fract((cur_psi + d_psi + BIO_TAU_F) / BIO_TAU_F) * BIO_TAU_F;
+fn kin_load_osc_step(cur_psi: f32, tgt_psi: f32, omega_eff: f32, n_load: f32, kappa: f32, eps: f32, dt: f32) -> f32 {
+  let d_psi = (omega_eff - kappa * n_load * cos(cur_psi) + eps * sin(tgt_psi - cur_psi)) * dt;
+  return fract((cur_psi + d_psi + KIN_TAU_F) / KIN_TAU_F) * KIN_TAU_F;
 }
 
-fn bio_blend_up_antipodal(n_macro: vec3<f32>, cling_w: f32, fwd_hint: vec3<f32>) -> vec3<f32> {
-  let anti_k = smoothstep(-0.72, -0.96, n_macro.y) * sin(clamp(cling_w, 0.0, 1.0) * BIO_PI_F) * 0.22;
-  let bias_t = bio_safe_norm(vec3<f32>(fwd_hint.x, 0.0, fwd_hint.z), vec3<f32>(1.0, 0.0, 0.0)) * anti_k;
-  return bio_safe_norm(mix(vec3<f32>(0.0, 1.0, 0.0), n_macro, cling_w) + bias_t, vec3<f32>(0.0, 1.0, 0.0));
+fn kin_blend_up_antipodal(n_surf: vec3<f32>, align_w: f32, fwd_hint: vec3<f32>) -> vec3<f32> {
+  let anti_k = smoothstep(-0.72, -0.96, n_surf.y) * sin(clamp(align_w, 0.0, 1.0) * KIN_PI_F) * 0.22;
+  let bias_t = kin_safe_norm(vec3<f32>(fwd_hint.x, 0.0, fwd_hint.z), vec3<f32>(1.0, 0.0, 0.0)) * anti_k;
+  return kin_safe_norm(mix(vec3<f32>(0.0, 1.0, 0.0), n_surf, align_w) + bias_t, vec3<f32>(0.0, 1.0, 0.0));
 }
 
-fn bio_sd_capsule_h(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>, ra: f32, rb: f32) -> vec2<f32> {
+fn kin_sd_capsule_h(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>, ra: f32, rb: f32) -> vec2<f32> {
   let ba = b - a;
   let pa = p - a;
   let h  = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
@@ -48,7 +49,7 @@ fn bio_sd_capsule_h(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>, ra: f32, rb: f32) 
   return vec2<f32>(length(pa - ba * h) - r, h);
 }
 
-fn bio_anywhere_foot_dir(
+fn kin_effector_stride_dir(
   p_anchor: vec3<f32>,
   p_com: vec3<f32>,
   fwd: vec3<f32>,
@@ -56,35 +57,35 @@ fn bio_anywhere_foot_dir(
   up_v: vec3<f32>,
   m_drive: f32,
   m_strafe: f32,
-  m_steer: f32
+  m_yaw: f32
 ) -> vec3<f32> {
   let r_raw = p_anchor - p_com;
   let r_tan = r_raw - up_v * dot(r_raw, up_v);
-  return bio_safe_norm(fwd * m_drive + right_v * m_strafe - cross(up_v, r_tan) * (m_steer * 1.55), fwd);
+  return kin_safe_norm(fwd * m_drive + right_v * m_strafe - cross(up_v, r_tan) * (m_yaw * 1.55), fwd);
 }
 
-fn bio_patagium_force(pa: vec3<f32>, pb: vec3<f32>, pc: vec3<f32>, v_wing: vec3<f32>, v_body: vec3<f32>) -> vec3<f32> {
-  let cr_w  = cross(pb - pa, pc - pa);
-  let area2 = length(cr_w);
+fn kin_foil_force(pa: vec3<f32>, pb: vec3<f32>, pc: vec3<f32>, v_surf: vec3<f32>, v_frame: vec3<f32>) -> vec3<f32> {
+  let cr_f  = cross(pb - pa, pc - pa);
+  let area2 = length(cr_f);
   if (area2 <= 1e-3) { return vec3<f32>(0.0); }
-  let n_wing = cr_w / area2;
-  let v_air  = -(v_wing + v_body) * 0.5;
-  let spd_a  = length(v_air);
-  return clamp(n_wing * (2.15 * area2 * spd_a * dot(v_air, n_wing)), vec3<f32>(-9.0), vec3<f32>(13.5));
+  let n_foil = cr_f / area2;
+  let v_flow = -(v_surf + v_frame) * 0.5;
+  let spd_f  = length(v_flow);
+  return clamp(n_foil * (2.15 * area2 * spd_f * dot(v_flow, n_foil)), vec3<f32>(-9.0), vec3<f32>(13.5));
 }
 
-fn bio_wolff_step(bone: f32, comp_strain: f32, w_rate: f32, growth: f32, dt: f32) -> f32 {
-  let bone_flr = mix(0.18, 0.78, smoothstep(1.6, 4.2, growth));
-  let grav_ld  = max(growth - 1.25, 0.0) * 0.008 * dt;
-  return clamp(bone + max(comp_strain, 0.0) * 0.35 * w_rate + grav_ld - 0.015 * dt, bone_flr, 1.0);
+fn kin_adapt_stiffness(stiff: f32, axial_load: f32, adapt_rate: f32, length_scale: f32, dt: f32) -> f32 {
+  let cap_flr = mix(0.18, 0.78, smoothstep(1.6, 4.2, length_scale));
+  let self_ld = max(length_scale - 1.25, 0.0) * 0.008 * dt;
+  return clamp(stiff + max(axial_load, 0.0) * 0.35 * adapt_rate + self_ld - 0.015 * dt, cap_flr, 1.0);
 }
 
-fn bio_davis_step(musc: f32, work_m: f32, d_rate: f32, growth: f32, dt: f32) -> f32 {
-  let musc_flr = mix(0.18, 0.78, smoothstep(1.6, 4.2, growth));
-  return clamp(musc + max(work_m, 0.0) * 1.45 * d_rate - 0.012 * dt, musc_flr, 1.0);
+fn kin_adapt_actuator(act_cap: f32, work_m: f32, adapt_rate: f32, length_scale: f32, dt: f32) -> f32 {
+  let cap_flr = mix(0.18, 0.78, smoothstep(1.6, 4.2, length_scale));
+  return clamp(act_cap + max(work_m, 0.0) * 1.45 * adapt_rate - 0.012 * dt, cap_flr, 1.0);
 }
 
-fn bio_step_lattice_ijk(ego_p: vec3<f32>, prev_ijk: vec3<f32>, vox_sz: f32) -> vec3<f32> {
+fn kin_step_lattice_ijk(ego_p: vec3<f32>, prev_ijk: vec3<f32>, vox_sz: f32) -> vec3<f32> {
   let tgt = round(ego_p / vox_sz);
   let err = abs(ego_p - prev_ijk * vox_sz);
   let thr = vec3<f32>(0.72 * vox_sz);
@@ -92,7 +93,7 @@ fn bio_step_lattice_ijk(ego_p: vec3<f32>, prev_ijk: vec3<f32>, vox_sz: f32) -> v
 }
 ")
 
-  ;; Compute shader 1: Articulated Tegotae CPG + Darboux + Z-Leg IK + Wolff/Davis + CoM Momentum Projection
+  ;; Compute shader 1: Articulated Load-Oscillator + Darboux + 3-Seg Chain IK + Load Adaptation + CoM Projection
   (defn articulated-step-compute-wgsl []
     (String.concat &[
       (biomech-lib-wgsl)
@@ -100,30 +101,30 @@ fn bio_step_lattice_ijk(ego_p: vec3<f32>, prev_ijk: vec3<f32>, vox_sz: f32) -> v
 @group(0) @binding(0) var<storage, read>       cmd_in   : array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read_write> node_pos : array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read_write> node_vel : array<vec4<f32>>;
-@group(0) @binding(3) var<storage, read_write> bio_st   : array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read_write> kin_st   : array<vec4<f32>>;
 
 @compute @workgroup_size(32)
 fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let s    = gid.x;
-  let nb   = s * 8u;
-  let cmd  = cmd_in[s]; // (drive, steer, cling_w, growth)
-  let dt   = 0.016667;
-  let grow = max(cmd.w, 0.35);
+  let s     = gid.x;
+  let nb    = s * 8u;
+  let cmd   = cmd_in[s]; // (drive, yaw_rate, align_w, length_scale)
+  let dt    = 0.016667;
+  let l_sc  = max(cmd.w, 0.35);
 
-  // 1. Darboux antipodal frame & Tegotae CPG step
-  var st0 = bio_st[s * 2u + 0u]; // (phi, psi0, bone, musc)
-  let n_m = bio_st[s * 2u + 1u].xyz;
-  let sp  = node_pos[nb + 0u].xyz - node_pos[nb + 3u].xyz;
-  let up  = bio_blend_up_antipodal(n_m, cmd.z, sp);
+  // 1. Darboux antipodal frame & load-entrained phase oscillator step
+  var st0 = kin_st[s * 2u + 0u]; // (phi, psi0, stiff_grade, act_grade)
+  let n_m = kin_st[s * 2u + 1u].xyz;
+  let chd = node_pos[nb + 0u].xyz - node_pos[nb + 3u].xyz;
+  let up  = kin_blend_up_antipodal(n_m, cmd.z, chd);
   let fb  = normalize(select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(up.x) > 0.85) - up * up.x);
-  let fwd = bio_safe_norm(sp - up * dot(sp, up), fb);
-  let rt  = bio_safe_norm(cross(fwd, up), vec3<f32>(0.0, 0.0, 1.0));
+  let fwd = kin_safe_norm(chd - up * dot(chd, up), fb);
+  let rt  = kin_safe_norm(cross(fwd, up), vec3<f32>(0.0, 0.0, 1.0));
 
-  let omega = BIO_TAU_F * 2.4 * bio_allometric_freq_scale(grow);
-  st0.x     = fract((st0.x + omega * dt) / BIO_TAU_F) * BIO_TAU_F;
-  st0.y     = bio_tegotae_step(st0.y, st0.x, omega, clamp(cmd.z, 0.0, 1.0), dt);
+  let omega = KIN_TAU_F * 2.4 * kin_scale_cadence(l_sc, -0.62);
+  st0.x     = fract((st0.x + omega * dt) / KIN_TAU_F) * KIN_TAU_F;
+  st0.y     = kin_load_osc_step(st0.y, st0.x, omega, clamp(cmd.z, 0.0, 1.0), 4.25, 2.85, dt);
 
-  // 2. CoM-relative Anywhere-Foot + 3-segment Z-folded leg IK + Patagium + Capsule Phoresy
+  // 2. CoM-relative end-effector stride + 3-segment folded chain IK + Planar foil + Dynamic capsule tether
   var com_anc = vec3<f32>(0.0);
   var m_tot   = 0.0;
   for (var i = 0u; i < 6u; i = i + 1u) {
@@ -133,16 +134,16 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
   com_anc /= max(m_tot, 1e-5);
 
-  let u_str  = bio_anywhere_foot_dir(node_pos[nb + 1u].xyz, com_anc, fwd, rt, up, cmd.x, 0.0, cmd.y);
-  let kp_tgt = u_str * (-cos(st0.y) * 0.45 * grow) - up * (0.55 * grow);
-  let k1_tgt = kp_tgt * 0.34 + fwd * (0.17 * grow) + rt * (0.04 * grow);
-  let k2_tgt = kp_tgt * 0.68 - fwd * (0.17 * grow) + rt * (0.04 * grow);
-  node_pos[nb + 4u] = vec4<f32>(node_pos[nb + 1u].xyz + k1_tgt, node_pos[nb + 4u].w);
-  node_pos[nb + 5u] = vec4<f32>(node_pos[nb + 1u].xyz + k2_tgt, node_pos[nb + 5u].w);
+  let u_str   = kin_effector_stride_dir(node_pos[nb + 1u].xyz, com_anc, fwd, rt, up, cmd.x, 0.0, cmd.y);
+  let end_tgt = u_str * (-cos(st0.y) * 0.45 * l_sc) - up * (0.55 * l_sc);
+  let j1_tgt  = end_tgt * 0.34 + fwd * (0.17 * l_sc) + rt * (0.04 * l_sc);
+  let j2_tgt  = end_tgt * 0.68 - fwd * (0.17 * l_sc) + rt * (0.04 * l_sc);
+  node_pos[nb + 4u] = vec4<f32>(node_pos[nb + 1u].xyz + j1_tgt, node_pos[nb + 4u].w);
+  node_pos[nb + 5u] = vec4<f32>(node_pos[nb + 1u].xyz + j2_tgt, node_pos[nb + 5u].w);
 
-  let f_wing = bio_patagium_force(node_pos[nb + 0u].xyz, node_pos[nb + 4u].xyz, node_pos[nb + 3u].xyz, node_vel[nb + 4u].xyz, node_vel[nb + 0u].xyz);
-  let ch_cap = bio_sd_capsule_h(node_pos[nb + 5u].xyz, node_pos[nb + 0u].xyz, node_pos[nb + 3u].xyz, 0.12, 0.10);
-  node_vel[nb + 4u] = vec4<f32>(node_vel[nb + 4u].xyz + f_wing * (dt * 0.01) + vec3<f32>(ch_cap.y * 0.0), node_vel[nb + 4u].w);
+  let f_foil = kin_foil_force(node_pos[nb + 0u].xyz, node_pos[nb + 4u].xyz, node_pos[nb + 3u].xyz, node_vel[nb + 4u].xyz, node_vel[nb + 0u].xyz);
+  let ch_cap = kin_sd_capsule_h(node_pos[nb + 5u].xyz, node_pos[nb + 0u].xyz, node_pos[nb + 3u].xyz, 0.12, 0.10);
+  node_vel[nb + 4u] = vec4<f32>(node_vel[nb + 4u].xyz + f_foil * (dt * 0.01) + vec3<f32>(ch_cap.y * 0.0), node_vel[nb + 4u].w);
 
   // 3. Exact Center-of-Mass Position Projection
   var com_post = vec3<f32>(0.0);
@@ -156,16 +157,16 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     node_pos[nb + i] = vec4<f32>(node_pos[nb + i].xyz - d_com, node_pos[nb + i].w);
   }
 
-  // 4. Wolff's Law & Davis's Law remodeling
-  st0.z = bio_wolff_step(st0.z, abs(cmd.x) * 0.25, 1.0, grow, dt);
-  st0.w = bio_davis_step(st0.w, length(kp_tgt) * 0.05, 1.0, grow, dt);
-  bio_st[s * 2u + 0u] = st0;
+  // 4. Load-driven structural stiffness & actuator capacity adaptation
+  st0.z = kin_adapt_stiffness(st0.z, abs(cmd.x) * 0.25, 1.0, l_sc, dt);
+  st0.w = kin_adapt_actuator(st0.w, length(end_tgt) * 0.05, 1.0, l_sc, dt);
+  kin_st[s * 2u + 0u] = st0;
 }
 "
     ]))
 
-  ;; Compute shader 2: Hysteresis-Snapped 3D Ego-Field + 4-Subsample SDF Face-Occluded Diffusion
-  ;; Accepts pluggable `user-sdf-wgsl` defining `fn bio_world_sdf(p: vec3<f32>) -> f32`!
+  ;; Compute shader 2: Hysteresis-Snapped 3D Egocentric Scalar Lattice + 4-Subsample SDF Face-Occluded Diffusion
+  ;; Accepts pluggable `user-sdf-wgsl` defining `fn kin_world_sdf(p: vec3<f32>) -> f32`!
   (defn ego-field-diffusion-compute-wgsl [grid-n user-sdf-wgsl]
     (let [gn-i  (if (>= grid-n 4) grid-n 16)
           gn-m1 (- gn-i 1)
@@ -174,44 +175,44 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         (biomech-lib-wgsl)
         @user-sdf-wgsl
         @"
-const BIO_EGO_N     : u32 = " (Int.str gn-i) @"u;
-const BIO_EGO_MAX_I : i32 = " (Int.str gn-m1) @";
-const BIO_EGO_SLICE : u32 = " (Int.str gn-sq) @"u;
-const BIO_EGO_VOX   : f32 = 1.20;
+const KIN_EGO_N     : u32 = " (Int.str gn-i) @"u;
+const KIN_EGO_MAX_I : i32 = " (Int.str gn-m1) @";
+const KIN_EGO_SLICE : u32 = " (Int.str gn-sq) @"u;
+const KIN_EGO_VOX   : f32 = 1.20;
 
-@group(0) @binding(0) var<storage, read>       scent_prev : array<vec4<f32>>;
+@group(0) @binding(0) var<storage, read>       field_prev : array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read_write> ego_meta   : array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read_write> scent_out  : array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read_write> field_out  : array<vec4<f32>>;
 
-fn bio_ego_idx3(ix: i32, iy: i32, iz: i32) -> u32 {
-  let cx = u32(clamp(ix, 0, BIO_EGO_MAX_I));
-  let cy = u32(clamp(iy, 0, BIO_EGO_MAX_I));
-  let cz = u32(clamp(iz, 0, BIO_EGO_MAX_I));
-  return (cz * BIO_EGO_SLICE) + (cy * BIO_EGO_N) + cx;
+fn kin_ego_idx3(ix: i32, iy: i32, iz: i32) -> u32 {
+  let cx = u32(clamp(ix, 0, KIN_EGO_MAX_I));
+  let cy = u32(clamp(iy, 0, KIN_EGO_MAX_I));
+  let cz = u32(clamp(iz, 0, KIN_EGO_MAX_I));
+  return (cz * KIN_EGO_SLICE) + (cy * KIN_EGO_N) + cx;
 }
 
-fn bio_face_open(a: vec3<f32>, b: vec3<f32>) -> f32 {
-  let d1 = min(bio_world_sdf(mix(a, b, 0.20)), bio_world_sdf(mix(a, b, 0.40)));
-  let d2 = min(bio_world_sdf(mix(a, b, 0.60)), bio_world_sdf(mix(a, b, 0.80)));
+fn kin_face_open(a: vec3<f32>, b: vec3<f32>) -> f32 {
+  let d1 = min(kin_world_sdf(mix(a, b, 0.20)), kin_world_sdf(mix(a, b, 0.40)));
+  let d2 = min(kin_world_sdf(mix(a, b, 0.60)), kin_world_sdf(mix(a, b, 0.80)));
   return smoothstep(-0.04, 0.14, min(d1, d2));
 }
 
-fn bio_prev_shifted(qx: i32, qy: i32, qz: i32, d_ijk: vec3<i32>) -> vec4<f32> {
+fn kin_prev_shifted(qx: i32, qy: i32, qz: i32, d_ijk: vec3<i32>) -> vec4<f32> {
   let sx = qx + d_ijk.x;
   let sy = qy + d_ijk.y;
   let sz = qz + d_ijk.z;
-  if (sx < 0 || sx > BIO_EGO_MAX_I || sy < 0 || sy > BIO_EGO_MAX_I || sz < 0 || sz > BIO_EGO_MAX_I) {
+  if (sx < 0 || sx > KIN_EGO_MAX_I || sy < 0 || sy > KIN_EGO_MAX_I || sz < 0 || sz > KIN_EGO_MAX_I) {
     return vec4<f32>(0.0);
   }
-  return scent_prev[bio_ego_idx3(sx, sy, sz)];
+  return field_prev[kin_ego_idx3(sx, sy, sz)];
 }
 
 @compute @workgroup_size(4, 4, 4)
 fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
-  if (gid.x < BIO_EGO_N && gid.y < BIO_EGO_N && gid.z < BIO_EGO_N) {
+  if (gid.x < KIN_EGO_N && gid.y < KIN_EGO_N && gid.z < KIN_EGO_N) {
     let ego_pos  = ego_meta[0].xyz;
     let prev_ijk = ego_meta[1].xyz;
-    let new_ijk  = bio_step_lattice_ijk(ego_pos, prev_ijk, BIO_EGO_VOX);
+    let new_ijk  = kin_step_lattice_ijk(ego_pos, prev_ijk, KIN_EGO_VOX);
     let d_ijk    = vec3<i32>(round(new_ijk - prev_ijk));
 
     if (gid.x == 0u && gid.y == 0u && gid.z == 0u) {
@@ -221,40 +222,40 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ix   = i32(gid.x);
     let iy   = i32(gid.y);
     let iz   = i32(gid.z);
-    let idx  = bio_ego_idx3(ix, iy, iz);
-    let half = f32(BIO_EGO_N) * 0.5;
-    let orig = (new_ijk - vec3<f32>(half)) * BIO_EGO_VOX;
-    let pvox = orig + (vec3<f32>(f32(ix), f32(iy), f32(iz)) + vec3<f32>(0.5)) * BIO_EGO_VOX;
-    let dsdf = bio_world_sdf(pvox);
+    let idx  = kin_ego_idx3(ix, iy, iz);
+    let half = f32(KIN_EGO_N) * 0.5;
+    let orig = (new_ijk - vec3<f32>(half)) * KIN_EGO_VOX;
+    let pvox = orig + (vec3<f32>(f32(ix), f32(iy), f32(iz)) + vec3<f32>(0.5)) * KIN_EGO_VOX;
+    let dsdf = kin_world_sdf(pvox);
 
-    var scent = 0.0;
+    var val = 0.0;
     if (dsdf > -0.22) {
-      let s_c  = bio_prev_shifted(ix,     iy,     iz,     d_ijk).x;
-      let s_px = bio_prev_shifted(ix + 1, iy,     iz,     d_ijk).x;
-      let s_nx = bio_prev_shifted(ix - 1, iy,     iz,     d_ijk).x;
-      let s_py = bio_prev_shifted(ix,     iy + 1, iz,     d_ijk).x;
-      let s_ny = bio_prev_shifted(ix,     iy - 1, iz,     d_ijk).x;
-      let s_pz = bio_prev_shifted(ix,     iy,     iz + 1, d_ijk).x;
-      let s_nz = bio_prev_shifted(ix,     iy,     iz - 1, d_ijk).x;
+      let s_c  = kin_prev_shifted(ix,     iy,     iz,     d_ijk).x;
+      let s_px = kin_prev_shifted(ix + 1, iy,     iz,     d_ijk).x;
+      let s_nx = kin_prev_shifted(ix - 1, iy,     iz,     d_ijk).x;
+      let s_py = kin_prev_shifted(ix,     iy + 1, iz,     d_ijk).x;
+      let s_ny = kin_prev_shifted(ix,     iy - 1, iz,     d_ijk).x;
+      let s_pz = kin_prev_shifted(ix,     iy,     iz + 1, d_ijk).x;
+      let s_nz = kin_prev_shifted(ix,     iy,     iz - 1, d_ijk).x;
 
       var g_px = 1.0; var g_nx = 1.0;
       var g_py = 1.0; var g_ny = 1.0;
       var g_pz = 1.0; var g_nz = 1.0;
       if (dsdf < 1.35) {
-        g_px = bio_face_open(pvox, pvox + vec3<f32>( BIO_EGO_VOX, 0.0, 0.0));
-        g_nx = bio_face_open(pvox, pvox + vec3<f32>(-BIO_EGO_VOX, 0.0, 0.0));
-        g_py = bio_face_open(pvox, pvox + vec3<f32>(0.0,  BIO_EGO_VOX, 0.0));
-        g_ny = bio_face_open(pvox, pvox + vec3<f32>(0.0, -BIO_EGO_VOX, 0.0));
-        g_pz = bio_face_open(pvox, pvox + vec3<f32>(0.0, 0.0,  BIO_EGO_VOX));
-        g_nz = bio_face_open(pvox, pvox + vec3<f32>(0.0, 0.0, -BIO_EGO_VOX));
+        g_px = kin_face_open(pvox, pvox + vec3<f32>( KIN_EGO_VOX, 0.0, 0.0));
+        g_nx = kin_face_open(pvox, pvox + vec3<f32>(-KIN_EGO_VOX, 0.0, 0.0));
+        g_py = kin_face_open(pvox, pvox + vec3<f32>(0.0,  KIN_EGO_VOX, 0.0));
+        g_ny = kin_face_open(pvox, pvox + vec3<f32>(0.0, -KIN_EGO_VOX, 0.0));
+        g_pz = kin_face_open(pvox, pvox + vec3<f32>(0.0, 0.0,  KIN_EGO_VOX));
+        g_nz = kin_face_open(pvox, pvox + vec3<f32>(0.0, 0.0, -KIN_EGO_VOX));
       }
 
       let flux = g_px * (s_px - s_c) + g_nx * (s_nx - s_c)
                + g_py * (s_py - s_c) + g_ny * (s_ny - s_c)
                + g_pz * (s_pz - s_c) + g_nz * (s_nz - s_c);
-      scent = clamp((s_c + 0.145 * flux) * 0.988, 0.0, 1.35);
+      val = clamp((s_c + 0.145 * flux) * 0.988, 0.0, 100.0);
     }
-    scent_out[idx] = vec4<f32>(scent, dsdf, 0.0, 1.0);
+    field_out[idx] = vec4<f32>(val, dsdf, 0.0, 1.0);
   }
 }
 "

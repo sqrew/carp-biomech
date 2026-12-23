@@ -2,20 +2,21 @@
 ;; carp-biomech / darboux_frame.carp
 ;; `C^1`-Continuous 3D SDF Surface-Tangent Darboux Frame (`T = fwd, B = right, N = up`):
 ;;   - `S^2` antipodal roll regularization (`blend-up-antipodal`) eliminating the
-;;     `180 deg` floor-to-inverted-ceiling `(0,1,0) + (0,-1,0) = (0,0,0)` gimbal flip!
-;;   - `SO(3)` dihedral corner parallel transport of body spine heading
-;;   - Biomechanical setal wall-adhesion & parkour kick-release laws!
+;;     `180 deg` `(0,1,0) + (0,-1,0) = (0,0,0)` antipodal singularity
+;;   - `SO(3)` dihedral crease parallel transport of reference frame heading
+;;   - Generalized normal surface adhesion & active detachment/release law
+;;   - Generalized directional anisotropic friction / surface-tangent ratchet contact
 ;; =============================================================================
 
 (load-once "tegotae_cpg.carp")
 
 (deftype DarbouxBasis [
-  fwd            (Vector3 Double) ;; Unit tangent heading `T`
-  right          (Vector3 Double) ;; Unit bitangent `B = T x N`
-  up             (Vector3 Double) ;; Unit regularized surface normal `N`
-  cling-weight   Double
-  suction-weight Double
-  grav-vec       (Vector3 Double)
+  fwd             (Vector3 Double) ;; Unit tangent heading `T`
+  right           (Vector3 Double) ;; Unit bitangent `B = T x N`
+  up              (Vector3 Double) ;; Unit regularized surface normal `N`
+  align-weight    Double
+  adhesion-weight Double
+  eff-accel       (Vector3 Double)
 ])
 
 (defmodule DarbouxFrame
@@ -38,69 +39,90 @@
           def-v    (Vector3.init 1.0 0.0 0.0)]
       (safe-norm &proj &def-v)))
 
-  ;; `S^2` Antipodal Roll Regularization (`shaders_common.carp` L439-443):
-  ;; Smoothly rolls `(0, +1, 0)` onto inverted `180 deg` ceilings `(0, -1, 0)` across `cling_w in [0, 1]`
-  ;; via a sinusoidal horizontal tangent bias so the interpolated vector NEVER passes near `(0, 0, 0)`!
-  (defn blend-up-antipodal [n-macro cling-w fwd-hint]
-    (let [cw     (TegotaeCpg.clamp-d cling-w 0.0 1.0)
-          ny     @(Vector3.y n-macro)
-          anti-k (* (* (TegotaeCpg.smoothstep-d -0.72 -0.96 ny)
-                       (Double.sin (* cw TegotaeCpg.pi-val)))
+  ;; `S^2` Antipodal Roll Regularization relative to arbitrary `ref-up`:
+  ;; Smoothly rolls `ref-up` onto antipodal `-ref-up` across `align-w in [0, 1]`
+  ;; via a sinusoidal orthogonal tangent bias so the interpolated normal never passes near `(0, 0, 0)`.
+  (defn blend-up-antipodal-ref [n-surf align-w heading-hint ref-up]
+    (let [def-up (Vector3.init 0.0 1.0 0.0)
+          u0     (safe-norm ref-up &def-up)
+          cw     (LoadOscBank.clamp-d align-w 0.0 1.0)
+          ndot   (Vector3.dot n-surf &u0)
+          anti-k (* (* (LoadOscBank.smoothstep-d -0.72 -0.96 ndot)
+                       (Double.sin (* cw LoadOscBank.pi-val)))
                     0.22)
-          fh-xz  (Vector3.init @(Vector3.x fwd-hint) 0.0 @(Vector3.z fwd-hint))
-          def-x  (Vector3.init 1.0 0.0 0.0)
-          bias-d (safe-norm &fh-xz &def-x)
+          fb-t   (tangent-fallback &u0)
+          h-tan  (Vector3.sub heading-hint &(Vector3.mul &u0 (Vector3.dot heading-hint &u0)))
+          bias-d (safe-norm &h-tan &fb-t)
           bias-t (Vector3.mul &bias-d anti-k)
-          world-up (Vector3.init 0.0 1.0 0.0)
           mixed  (Vector3.init
-                   (+ (TegotaeCpg.mix-d 0.0 @(Vector3.x n-macro) cw) @(Vector3.x &bias-t))
-                   (+ (TegotaeCpg.mix-d 1.0 ny cw)                   @(Vector3.y &bias-t))
-                   (+ (TegotaeCpg.mix-d 0.0 @(Vector3.z n-macro) cw) @(Vector3.z &bias-t)))]
-      (safe-norm &mixed &world-up)))
+                   (+ (LoadOscBank.mix-d @(Vector3.x &u0) @(Vector3.x n-surf) cw) @(Vector3.x &bias-t))
+                   (+ (LoadOscBank.mix-d @(Vector3.y &u0) @(Vector3.y n-surf) cw) @(Vector3.y &bias-t))
+                   (+ (LoadOscBank.mix-d @(Vector3.z &u0) @(Vector3.z n-surf) cw) @(Vector3.z &bias-t)))]
+      (safe-norm &mixed &u0)))
 
-  ;; Biomechanical Setal Wall/Ceiling Adhesion & Active Parkour Kick-Release Law
-  ;; (`shaders_common.carp` L842-845):
-  ;;   - Active `vault-cmd > 0.46` peels setae smoothly (`1 - smoothstep(0.46, 0.72, vault_cmd)`)
-  ;;   - Outward flight (`vel . n_macro > 1.35` at `d_surf > 0.74 * growth`) drops suction to `0.0`
-  ;;   - Ragdolling (`muscle-tone -> 0`) immediately releases suction (`tone^2`)!
-  (defn compute-suction [cling-w vault-cmd n-macro vel-pelv d-surf growth muscle-tone]
-    (let [tone     (TegotaeCpg.clamp-d muscle-tone 0.0 1.0)
-          tone2    (* tone tone)
-          cw       (TegotaeCpg.clamp-d cling-w 0.0 1.0)
-          kick-rel (TegotaeCpg.smoothstep-d 0.46 0.72 vault-cmd)
-          fly-away (and (> vault-cmd 0.46)
-                        (and (< @(Vector3.y n-macro) 0.55)
-                             (and (> d-surf (* 0.74 growth))
-                                  (> (Vector3.dot vel-pelv n-macro) 1.35))))]
-      (if fly-away
+  (defn blend-up-antipodal [n-surf align-w heading-hint]
+    (let [world-up (Vector3.init 0.0 1.0 0.0)]
+      (blend-up-antipodal-ref n-surf align-w heading-hint &world-up)))
+
+  ;; Generalized Normal Surface Adhesion & Active Detachment Law:
+  ;;   - Active `release-cmd > 0.46` detaches smoothly (`1 - smoothstep(0.46, 0.72, release_cmd)`)
+  ;;   - Outward departure (`vel . n_surf > 1.35` beyond `0.74 * length_scale`) drops adhesion to `0.0`
+  ;;   - Scales quadratically with `actuation-gain in [0, 1]` (`0` = passive/unpowered free-fall)
+  (defn compute-normal-adhesion [align-w release-cmd n-surf body-vel surf-dist length-scale actuation-gain]
+    (let [act    (LoadOscBank.clamp-d actuation-gain 0.0 1.0)
+          act2   (* act act)
+          cw     (LoadOscBank.clamp-d align-w 0.0 1.0)
+          rel    (LoadOscBank.smoothstep-d 0.46 0.72 release-cmd)
+          depart (and (> release-cmd 0.46)
+                      (and (< @(Vector3.y n-surf) 0.55)
+                           (and (> surf-dist (* 0.74 length-scale))
+                                (> (Vector3.dot body-vel n-surf) 1.35))))]
+      (if depart
         0.0
-        (* (* cw (- 1.0 kick-rel)) tone2))))
+        (* (* cw (- 1.0 rel)) act2))))
+
+  ;; Generalized Surface-Tangent Directional Anisotropic Friction / Ratchet Contact Step:
+  ;; Suppresses lateral drift (`k-lat * mu`) and reverse slip (`k-back * mu` when `slip_fwd < 0`),
+  ;; while allowing low-drag forward tangential glide (`k-fwd`) + active tangential drive impulse!
+  (defn anisotropic-ratchet-step [pos pos-prev n-surf tangent-axis lat-fallback mu drive-cmd length-scale dt k-lat k-back k-fwd]
+    (let [disp    (Vector3.sub pos pos-prev)
+          tang    (Vector3.sub &disp &(Vector3.mul n-surf (Vector3.dot &disp n-surf)))
+          fb-t    (tangent-fallback n-surf)
+          ax-tan  (Vector3.sub tangent-axis &(Vector3.mul n-surf (Vector3.dot tangent-axis n-surf)))
+          dir-fwd (safe-norm &ax-tan &fb-t)
+          lat-raw (Vector3.cross &dir-fwd n-surf)
+          dir-lat (safe-norm &lat-raw lat-fallback)
+          mu-c    (LoadOscBank.clamp-d mu 0.0 1.0)
+          slip-f  (Vector3.dot &tang &dir-fwd)
+          slip-l  (Vector3.dot &tang &dir-lat)
+          cor-lat (Vector3.mul &dir-lat (* (* slip-l k-lat) mu-c))
+          cor-fwd (if (< slip-f 0.0)
+                    (Vector3.mul &dir-fwd (* (* slip-f k-back) mu-c))
+                    (Vector3.mul &dir-fwd (* slip-f k-fwd)))
+          prop    (Vector3.mul &dir-fwd (* (* (* 2.45 drive-cmd) mu-c) (* dt length-scale)))]
+      (Vector3.add &(Vector3.sub &(Vector3.sub pos &cor-lat) &cor-fwd) &prop)))
 
   ;; Builds an exact right-handed orthonormal Darboux surface-tangent frame `(fwd, right, up)`
-  ;; with `SO(3)` dihedral corner parallel transport (`n-tail -> up`) and setal gravity vector!
-  (defn build-basis [n-macro n-tail spine-chord cling-w vault-cmd vel-pelv d-surf growth muscle-tone]
-    (let [cw       (TegotaeCpg.clamp-d cling-w 0.0 1.0)
-          up-eff   (blend-up-antipodal n-macro cw spine-chord)
+  ;; with `SO(3)` dihedral crease parallel transport (`n-prev -> up`) and effective normal-adhesion acceleration!
+  (defn build-basis [n-surf n-prev axis-chord align-w release-cmd body-vel surf-dist length-scale actuation-gain]
+    (let [cw       (LoadOscBank.clamp-d align-w 0.0 1.0)
+          up-eff   (blend-up-antipodal n-surf cw axis-chord)
           fb-t     (tangent-fallback &up-eff)
-          nt-eff   (if (> cw 0.05) (Vector3.copy n-tail) (Vector3.init 0.0 1.0 0.0))
-          ;; Dihedral corner transport: folds tail-to-head spine chord cleanly across 90-deg creases
-          s-tr     (Vector3.sub spine-chord &(Vector3.mul &nt-eff (* (Vector3.dot spine-chord &up-eff) cw)))
+          np-eff   (if (> cw 0.05) (Vector3.copy n-prev) (Vector3.init 0.0 1.0 0.0))
+          ;; Dihedral corner transport: folds reference chord cleanly across 90-deg manifold creases
+          s-tr     (Vector3.sub axis-chord &(Vector3.mul &np-eff (* (Vector3.dot axis-chord &up-eff) cw)))
           sp-tan   (Vector3.sub &s-tr &(Vector3.mul &up-eff (Vector3.dot &s-tr &up-eff)))
           fwd-h    (safe-norm &sp-tan &fb-t)
           rt-raw   (Vector3.cross &fwd-h &up-eff)
           def-z    (Vector3.init 0.0 0.0 1.0)
           right-b  (safe-norm &rt-raw &def-z)
-          ;; Re-cross `up x right` or `right` to ensure machine-precision `< 1e-15` orthonormality
           fwd-orth (safe-norm &(Vector3.cross &up-eff &right-b) &fwd-h)
-          ;; Note: `fwd x up = right` => `up x right = -fwd`, so `right = normalize(fwd x up)` and `fwd = normalize(right x up)`?
-          ;; Check right-hand rule: if `fwd = (1,0,0)` and `up = (0,1,0)`, `right = fwd x up = (0,0,1)`,
-          ;; and `up x right = (0,1,0) x (0,0,1) = (+1, 0, 0) == +fwd`!
-          suct     (compute-suction cw vault-cmd n-macro vel-pelv d-surf growth muscle-tone)
-          g-world  (Vector3.init 0.0 -18.5 0.0)
-          g-suct   (Vector3.mul &up-eff -20.5)
-          grav     (Vector3.init
-                     (TegotaeCpg.mix-d @(Vector3.x &g-world) @(Vector3.x &g-suct) suct)
-                     (TegotaeCpg.mix-d @(Vector3.y &g-world) @(Vector3.y &g-suct) suct)
-                     (TegotaeCpg.mix-d @(Vector3.z &g-world) @(Vector3.z &g-suct) suct))]
-      (DarbouxBasis.init fwd-orth right-b up-eff cw suct grav)))
+          adh      (compute-normal-adhesion cw release-cmd n-surf body-vel surf-dist length-scale actuation-gain)
+          a-world  (Vector3.init 0.0 -18.5 0.0)
+          a-norm   (Vector3.mul &up-eff -20.5)
+          acc-eff  (Vector3.init
+                     (LoadOscBank.mix-d @(Vector3.x &a-world) @(Vector3.x &a-norm) adh)
+                     (LoadOscBank.mix-d @(Vector3.y &a-world) @(Vector3.y &a-norm) adh)
+                     (LoadOscBank.mix-d @(Vector3.z &a-world) @(Vector3.z &a-norm) adh))]
+      (DarbouxBasis.init fwd-orth right-b up-eff cw adh acc-eff)))
 )

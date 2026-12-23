@@ -1,16 +1,18 @@
 ;; =============================================================================
 ;; carp-biomech / test/biomech_test.carp
 ;; Verification Suite for `carp-biomech`:
-;;   1. Owaki *Tegotae* Load Entrainment Holds Stance Phase Under Load +
-;;      Froude Allometric Cadence Scaling (`f ~ L^-0.62`)
-;;   2. Darboux `90 deg -> 180 deg` Ceiling Frame Orthonormality Without Gimbal Flip
-;;      + Setal Suction Release on Active Kick / Ragdoll
-;;   3. Exact Center-of-Mass Momentum Projection Preserves Total Linear Momentum
-;;      to `< 1e-12` (+ 3-Seg Z-Leg IK, Anywhere-Foot, Worm Ratchet, Patagium & Phoresy!)
-;;   4. Wolff's Law Stiffens Loaded Cortical Bone Compliance + Davis's Law Hypertrophy
+;;   1. `LoadOscBank` Load Entrainment Holds Support Phase Under Reaction Load +
+;;      Configurable Power-Law Scale Cadence (`L^alpha`)
+;;   2. `DarbouxFrame` `90 deg -> 180 deg` Overhang Orthonormality Without Gimbal
+;;      Singularity + Normal Adhesion Active Release & Zero-Power Detachment
+;;   3. `ArticulatedIK` Exact CoM Linear Momentum Projection (`< 1e-12`),
+;;      Support-Polygon CoM Stability Projection, 3-Link & `N`-Link FABRIK Chain IK,
+;;      Omnidirectional End-Effector Yaw, Directional Ratchet, Planar Foil &
+;;      Galilean Dynamic Anchor Attachment
+;;   4. `StructuralAdapt` Load-Driven Stiffness & Work-Driven Actuator Adaptation
 ;;   5. `EgoField3D` Hysteresis Sub-Voxel Motion (Zero Blur) + 4-Subsample SDF
-;;      Diffusion Blocks 100% of Scent Across a Thin Solid Wall While Diffusing
-;;      Cleanly Around an Open Doorway!
+;;      Diffusion Blocks 100% of Scalar Flux Across a Thin Solid Wall While
+;;      Diffusing Cleanly Through an Open Aperture
 ;;   6. Live Radeon RX 580 `WGPUComputePipeline` Compilation of All `BiomechWGSL` Shaders!
 ;; =============================================================================
 
@@ -40,69 +42,71 @@
 (defn sealed-thin-wall-sdf [p]
   (- (Double.abs @(Vector3.x p)) 0.18))
 
-;; Same thin wall at `x = 0.0` (`|x| - 0.18`), WITH an open doorway carved at `z >= 1.2` (`z - 1.2`)!
-(defn doorway-thin-wall-sdf [p]
+;; Same thin wall at `x = 0.0` (`|x| - 0.18`), WITH an open aperture carved at `z >= 1.2` (`z - 1.2`)!
+(defn aperture-thin-wall-sdf [p]
   (let [d-wall (- (Double.abs @(Vector3.x p)) 0.18)
-        d-door (- @(Vector3.z p) 1.20)]
-    (if (> d-door d-wall) d-door d-wall)))
+        d-open (- @(Vector3.z p) 1.20)]
+    (if (> d-open d-wall) d-open d-wall)))
 
 (defn main []
   (let [state (Test.State.init 0 0)]
     (do
       ;; -----------------------------------------------------------------------
-      ;; 1. *Tegotae* Load Entrainment Holds Stance Phase + Froude Allometric Cadence
+      ;; 1. `LoadOscBank` Load Entrainment + Configurable Scale-Dependent Cadence
       ;; -----------------------------------------------------------------------
-      (let [f-mite  (TegotaeCpg.allometric-freq-scale 0.35)
-            f-norm  (TegotaeCpg.allometric-freq-scale 1.00)
-            f-kaiju (TegotaeCpg.allometric-freq-scale 8.50)]
+      (let [f-small (LoadOscBank.scale-cadence 0.35)
+            f-unit  (LoadOscBank.scale-cadence 1.00)
+            f-large (LoadOscBank.scale-cadence 8.50)
+            f-inv   (LoadOscBank.scale-cadence-cfg 8.50 0.0 0.25 2.0)]
         (set! state (Test.assert-true &state
-                      (and (> f-mite 1.80) (and (approx= 1.0 f-norm 0.0001) (< f-kaiju 0.35)))
-                      "Froude allometric cadence scaling (L^-0.62) spans skittering mites -> slow Kaiju")))
+                      (and (> f-small 1.80)
+                           (and (approx= 1.0 f-unit 0.0001)
+                                (and (< f-large 0.35)
+                                     (approx= 1.0 f-inv 0.0001))))
+                      "LoadOscBank power-law scale cadence supports Froude/dynamic scaling & scale-invariant 0.0 exponent")))
 
-      ;; Compare Limb 0 (heavy ground-reaction load N=2.2) vs Limb 2 (unloaded N=0.0), both starting
-      ;; in late stance (`psi = 5.95 rad ~ -0.33 rad`, `lift < 0`, `cos(psi) > 0.94`) with weak inter-limb
-      ;; pull (`eps = 0.25`) so local Tegotae sensory feedback governs stance-to-swing liftoff!
-      (let [cpg   (TegotaeCpg.new 4 1.20)
+      ;; Compare Channel 0 (reaction load N=2.2) vs Channel 2 (unloaded N=0.0), both starting
+      ;; in late support (`psi = 5.95 rad`, `lift < 0`, `cos(psi) > 0.94`) with weak inter-channel pull
+      (let [bank  (LoadOscBank.new 4 1.20)
             loads [2.20 0.0 0.0 0.0]]
         (do
-          (TegotaeCpg.set-eps-couple! &cpg 0.25)
-          (TegotaeCpg.set-phi-master! &cpg 5.95)
-          (Array.aset! (TegotaeCpg.phase-offsets &cpg) 0 0.0)
-          (Array.aset! (TegotaeCpg.phase-offsets &cpg) 2 0.0)
-          (Array.aset! (TegotaeCpg.psi-limbs &cpg) 0 5.95)
-          (Array.aset! (TegotaeCpg.psi-limbs &cpg) 2 5.95)
+          (LoadOscBank.set-eps-couple! &bank 0.25)
+          (LoadOscBank.set-phi-master! &bank 5.95)
+          (Array.aset! (LoadOscBank.phase-offsets &bank) 0 0.0)
+          (Array.aset! (LoadOscBank.phase-offsets &bank) 2 0.0)
+          (Array.aset! (LoadOscBank.phases &bank) 0 5.95)
+          (Array.aset! (LoadOscBank.phases &bank) 2 5.95)
           (for [st 0 12]
-            (TegotaeCpg.step! &cpg &loads 1.0 0.0 0.015))
-          (let [lift-loaded   (TegotaeCpg.limb-lift &cpg 0)
-                lift-unloaded (TegotaeCpg.limb-lift &cpg 2)]
+            (LoadOscBank.step! &bank &loads 1.0 0.0 0.015))
+          (let [lift-loaded   (LoadOscBank.channel-lift &bank 0)
+                lift-unloaded (LoadOscBank.channel-lift &bank 2)]
             (set! state (Test.assert-true &state
                           (and (< lift-loaded 0.0) (> lift-unloaded 0.45))
-                          "Owaki Tegotae load entrainment holds loaded foot in stance (< 0) while unloaded foot enters swing")))))
+                          "LoadOscBank load feedback holds loaded channel in support (< 0) while unloaded enters return")))))
 
       ;; -----------------------------------------------------------------------
-      ;; 2. Darboux `90 deg -> 180 deg` Ceiling Orthonormality Without Gimbal Flip
+      ;; 2. Darboux `90 deg -> 180 deg` Overhang Orthonormality & Normal Adhesion
       ;; -----------------------------------------------------------------------
-      (let [n-wall    (Vector3.init -1.0  0.0 0.0) ;; 90-deg sheer vertical wall
-            n-ceil    (Vector3.init  0.0 -1.0 0.0) ;; 180-deg inverted overhang ceiling!
-            sp-chord  (Vector3.init  0.0  0.0 1.2)
-            v-zero    (Vector3.init  0.0  0.0 0.0)
-            ortho-ok  true
-            no-flip   true
-            prev-up   (Vector3.init  0.0  1.0 0.0)]
+      (let [n-wall   (Vector3.init -1.0  0.0 0.0)
+            n-ceil   (Vector3.init  0.0 -1.0 0.0)
+            ax-chord (Vector3.init  0.0  0.0 1.2)
+            v-zero   (Vector3.init  0.0  0.0 0.0)
+            ortho-ok true
+            no-flip  true
+            prev-up  (Vector3.init  0.0  1.0 0.0)]
         (do
-          ;; Sweep `cling_w` from `0.0 -> 1.0` in 20 steps directly against antipodal ceiling `(0, -1, 0)`!
           (for [k 0 21]
-            (let [cw    (* (Double.from-int k) 0.05)
-                  basis (DarbouxFrame.build-basis &n-ceil &n-wall &sp-chord cw 0.0 &v-zero 0.25 1.0 1.0)
-                  t     (DarbouxBasis.fwd &basis)
-                  b     (DarbouxBasis.right &basis)
-                  n     (DarbouxBasis.up &basis)
-                  err-t (Double.abs (- (Vector3.mag t) 1.0))
-                  err-b (Double.abs (- (Vector3.mag b) 1.0))
-                  err-n (Double.abs (- (Vector3.mag n) 1.0))
-                  dtb   (Double.abs (Vector3.dot t b))
-                  dtn   (Double.abs (Vector3.dot t n))
-                  dbn   (Double.abs (Vector3.dot b n))
+            (let [cw       (* (Double.from-int k) 0.05)
+                  basis    (DarbouxFrame.build-basis &n-ceil &n-wall &ax-chord cw 0.0 &v-zero 0.25 1.0 1.0)
+                  t        (DarbouxBasis.fwd &basis)
+                  b        (DarbouxBasis.right &basis)
+                  n        (DarbouxBasis.up &basis)
+                  err-t    (Double.abs (- (Vector3.mag t) 1.0))
+                  err-b    (Double.abs (- (Vector3.mag b) 1.0))
+                  err-n    (Double.abs (- (Vector3.mag n) 1.0))
+                  dtb      (Double.abs (Vector3.dot t b))
+                  dtn      (Double.abs (Vector3.dot t n))
+                  dbn      (Double.abs (Vector3.dot b n))
                   step-dot (Vector3.dot &prev-up n)]
               (do
                 (when (or (> err-t 0.000000000001)
@@ -111,27 +115,26 @@
                                   (or (> dtb 0.000000000001)
                                       (or (> dtn 0.000000000001) (> dbn 0.000000000001))))))
                   (set! ortho-ok false))
-                ;; Adjacent 5% cling steps must never suddenly flip normal by > 90 deg (`dot > 0.5`)
                 (when (< step-dot 0.50)
                   (set! no-flip false))
                 (set! prev-up @n))))
           (set! state (Test.assert-true &state ortho-ok
-                        "Darboux 90->180-deg ceiling basis maintains exact < 1e-12 orthonormality at all cling weights"))
+                        "Darboux 90->180-deg overhang basis maintains exact < 1e-12 orthonormality at all align weights"))
           (set! state (Test.assert-true &state no-flip
-                        "Darboux S^2 antipodal roll regularization transitions floor -> 180-deg ceiling with zero gimbal flip"))
+                        "Darboux S^2 antipodal roll regularization transitions floor -> 180-deg overhang with zero gimbal flip"))
 
-          ;; Setal suction & active parkour kick-release / ragdoll release check
-          (let [s-cling (DarbouxFrame.compute-suction 1.0 0.0  &n-wall &v-zero 0.25 1.0 1.0)
-                s-kick  (DarbouxFrame.compute-suction 1.0 0.85 &n-wall &v-zero 0.25 1.0 1.0)
-                s-rag   (DarbouxFrame.compute-suction 1.0 0.0  &n-wall &v-zero 0.25 1.0 0.0)]
+          ;; Normal surface adhesion & active detachment / zero-actuation release check
+          (let [a-hold (DarbouxFrame.compute-normal-adhesion 1.0 0.0  &n-wall &v-zero 0.25 1.0 1.0)
+                a-rel  (DarbouxFrame.compute-normal-adhesion 1.0 0.85 &n-wall &v-zero 0.25 1.0 1.0)
+                a-off  (DarbouxFrame.compute-normal-adhesion 1.0 0.0  &n-wall &v-zero 0.25 1.0 0.0)]
             (set! state (Test.assert-true &state
-                          (and (approx= 1.0 s-cling 0.0001)
-                               (and (approx= 0.0 s-kick 0.0001) (approx= 0.0 s-rag 0.0001)))
-                          "Darboux setal adhesion engages on wall and releases cleanly on vault kick or ragdoll")))))
+                          (and (approx= 1.0 a-hold 0.0001)
+                               (and (approx= 0.0 a-rel 0.0001) (approx= 0.0 a-off 0.0001)))
+                          "Darboux normal adhesion engages on vertical surface & detaches on release command or zero power")))))
 
       ;; -----------------------------------------------------------------------
-      ;; 3. Exact CoM Momentum Projection (`< 1e-12`), Z-Leg IK, Anywhere-Foot,
-      ;;    Worm Ratchet, Patagium Lift & Galilean Moving-Capsule Phoresy
+      ;; 3. Exact CoM Momentum Projection, Support-Polygon CoM Projection,
+      ;;    3-Link & N-Link FABRIK Chain IK, Ratchet, Planar Foil & Dynamic Tether
       ;; -----------------------------------------------------------------------
       (let [masses   [2.4 1.8 3.1 0.65 0.42 0.38]
             pos-anc  [(Vector3.init 0.0 1.0  0.5)
@@ -140,7 +143,6 @@
                       (Vector3.init 0.4 0.5  0.1)
                       (Vector3.init -0.4 0.5 0.1)
                       (Vector3.init 0.0 0.8 -1.2)]
-            ;; Perturb positions asymmetrically to simulate unprojected internal constraint impulses
             pos-post [(Vector3.init  0.14 1.28  0.55)
                       (Vector3.init -0.05 1.19 -0.04)
                       (Vector3.init  0.08 1.12 -0.52)
@@ -174,102 +176,128 @@
               (set! state (Test.assert-true &state (< mom-err 0.000000000001)
                             "ArticulatedIK.project-com-momentum! preserves exact total linear momentum to < 1e-12"))))))
 
-      ;; Z-Leg IK, Anywhere-Foot differential yaw, Worm Ratchet anisotropy, Patagium & Phoresy checks
-      (let [zpose  (ArticulatedIK.solve-z-leg &(Vector3.init 0.0 -0.60 0.25)
-                                              &(Vector3.init 0.0 0.0 1.0)
-                                              &(Vector3.init 1.0 0.0 0.0) 1.0 1.0)
+      ;; General 5-Segment FABRIK Chain IK + Support-Polygon CoM Stability Projection
+      (let [joints  [(Vector3.init 0.0 0.0 0.0)
+                     (Vector3.init 0.5 0.0 0.0)
+                     (Vector3.init 1.0 0.0 0.0)
+                     (Vector3.init 1.5 0.0 0.0)
+                     (Vector3.init 2.0 0.0 0.0)
+                     (Vector3.init 2.5 0.0 0.0)]
+            lengths [0.5 0.5 0.5 0.5 0.5]
+            tgt     (Vector3.init 1.1 1.2 -0.6)
+            ik-err  (ArticulatedIK.solve-fabrik-chain! &joints &lengths &tgt 0.0001 16)
+            root-d  (Vector3.mag (Array.unsafe-nth &joints 0))
+            len-ok  (let [ok true]
+                      (do
+                        (for [i 0 5]
+                          (let [li (Vector3.mag &(Vector3.sub (Array.unsafe-nth &joints (+ i 1))
+                                                              (Array.unsafe-nth &joints i)))]
+                            (when (> (Double.abs (- li 0.5)) 0.0001)
+                              (set! ok false))))
+                        ok))
+            sup-pts [(Vector3.init -1.0 0.0 -1.0)
+                     (Vector3.init  1.0 0.0 -1.0)
+                     (Vector3.init  1.0 0.0  1.0)
+                     (Vector3.init -1.0 0.0  1.0)]
+            com-out (Vector3.init 2.4 0.85 1.8)
+            com-prj (ArticulatedIK.project-com-support-polygon &com-out &sup-pts &(Vector3.init 0.0 1.0 0.0) 0.15)]
+        (do
+          (set! state (Test.assert-true &state (and (< ik-err 0.001) (and (< root-d 0.000001) len-ok))
+                        "ArticulatedIK.solve-fabrik-chain! converges 5-segment 3D chain to target with exact link lengths"))
+          (set! state (Test.assert-true &state
+                        (and (<= (Double.abs @(Vector3.x &com-prj)) 0.8501)
+                             (and (<= (Double.abs @(Vector3.z &com-prj)) 0.8501)
+                                  (approx= 0.85 @(Vector3.y &com-prj) 0.0001)))
+                        "ArticulatedIK.project-com-support-polygon clamps overhanging CoM inside support polygon margin"))))
+
+      ;; 3-Link Folded Chain, Omnidirectional Yaw, Directional Ratchet, Planar Foil & Dynamic Anchor Tether
+      (let [cpose  (ArticulatedIK.solve-3seg-chain &(Vector3.init 0.0 -0.60 0.25)
+                                                   &(Vector3.init 0.0 0.0 1.0)
+                                                   &(Vector3.init 1.0 0.0 0.0) 1.0 1.0)
             n-up   (Vector3.init 0.0 1.0 0.0)
-            sp-ch  (Vector3.init 0.0 0.0 1.0)
+            ax-ch  (Vector3.init 0.0 0.0 1.0)
             vz     (Vector3.init 0.0 0.0 0.0)
-            basis  (DarbouxFrame.build-basis &n-up &n-up &sp-ch 0.0 0.0 &vz 0.0 1.0 1.0)
-            ;; Pure in-place yaw (`drive = 0`, `steer = +1`): left hip `(-1,0,0)` vs right hip `(+1,0,0)` must push in opposite Z directions!
-            u-left (ArticulatedIK.anywhere-foot-stride-dir &(Vector3.init -1.0 0.0 0.0) &vz &basis 0.0 0.0 1.0)
-            u-rght (ArticulatedIK.anywhere-foot-stride-dir &(Vector3.init  1.0 0.0 0.0) &vz &basis 0.0 0.0 1.0)
-            ;; Worm ratchet: backward slip `(0, 0, -0.5)` is cancelled whereas forward glide `(0, 0, +0.5)` is preserved!
-            p-back (ArticulatedIK.worm-ratchet-step &(Vector3.init 0.0 0.0 -0.5) &vz &n-up &sp-ch &(Vector3.init 1.0 0.0 0.0) 0.95 0.0 1.0 0.02)
-            p-fwds (ArticulatedIK.worm-ratchet-step &(Vector3.init 0.0 0.0  0.5) &vz &n-up &sp-ch &(Vector3.init 1.0 0.0 0.0) 0.95 0.0 1.0 0.02)
-            ;; Patagium wing triangle moving downward `(0, -4, 0)` generates upward `+Y` aerodynamic lift!
-            f-wing (ArticulatedIK.patagium-aero-force
+            basis  (DarbouxFrame.build-basis &n-up &n-up &ax-ch 0.0 0.0 &vz 0.0 1.0 1.0)
+            u-left (ArticulatedIK.effector-stride-dir &(Vector3.init -1.0 0.0 0.0) &vz &basis 0.0 0.0 1.0)
+            u-rght (ArticulatedIK.effector-stride-dir &(Vector3.init  1.0 0.0 0.0) &vz &basis 0.0 0.0 1.0)
+            p-back (ArticulatedIK.directional-ratchet-step &(Vector3.init 0.0 0.0 -0.5) &vz &n-up &ax-ch &(Vector3.init 1.0 0.0 0.0) 0.95 0.0 1.0 0.02)
+            p-fwds (ArticulatedIK.directional-ratchet-step &(Vector3.init 0.0 0.0  0.5) &vz &n-up &ax-ch &(Vector3.init 1.0 0.0 0.0) 0.95 0.0 1.0 0.02)
+            f-foil (ArticulatedIK.planar-foil-force
                      &(Vector3.init 0.0 0.0 0.0) &(Vector3.init 1.0 0.0 0.0) &(Vector3.init 0.0 0.0 -1.0)
                      &(Vector3.init 0.0 -4.0 0.0) &(Vector3.init 0.0 -4.0 0.0))
-            ;; Galilean phoresy: moving host capsule translating at `(+3.0, 0.0, 0.0) m/s` advects clinging climber along `+X`!
-            caps   [(PhoresyCapsule.init (Vector3.init 0.0 0.0 0.0) (Vector3.init 0.0 2.0 0.0) 0.50 0.50 (Vector3.init 3.0 0.0 0.0))]
-            phor   (ArticulatedIK.advect-phoresy-node &(Vector3.init 0.0 1.0 0.55) &vz &caps 0.06 0.6 0.10)]
+            ancs   [(MovingAnchorCapsule.init (Vector3.init 0.0 0.0 0.0) (Vector3.init 0.0 2.0 0.0) 0.50 0.50 (Vector3.init 3.0 0.0 0.0))]
+            teth   (ArticulatedIK.attach-dynamic-anchor &(Vector3.init 0.0 1.0 0.55) &vz &ancs 0.06 0.18 0.10)]
         (do
           (set! state (Test.assert-true &state
-                        (and (> @(Vector3.z (ZLegPose.k1-rel &zpose)) @(Vector3.z (ZLegPose.k2-rel &zpose)))
-                             (approx= 1.38 (+ (+ @(ZLegPose.l1 &zpose) @(ZLegPose.l2 &zpose)) @(ZLegPose.l3 &zpose)) 0.0001))
-                        "ArticulatedIK 3-segment Z-folded digitigrade leg bows knee forward & hock backward"))
+                        (and (> @(Vector3.z (Chain3Pose.j1-rel &cpose)) @(Vector3.z (Chain3Pose.j2-rel &cpose)))
+                             (approx= 1.38 (+ (+ @(Chain3Pose.l1 &cpose) @(Chain3Pose.l2 &cpose)) @(Chain3Pose.l3 &cpose)) 0.0001))
+                        "ArticulatedIK 3-link folded chain bows proximal joint forward & distal joint backward"))
           (set! state (Test.assert-true &state
                         (< (* @(Vector3.z &u-left) @(Vector3.z &u-rght)) -0.85)
-                        "Anywhere-Foot CoM-relative stride produces opposite L/R differential yaw drives"))
+                        "CoM-relative end-effector stride produces opposite L/R differential yaw drives"))
           (set! state (Test.assert-true &state
                         (and (< (Double.abs @(Vector3.z &p-back)) 0.05) (> @(Vector3.z &p-fwds) 0.45))
-                        "Anisotropic ventral-scale worm ratchet locks backward slip while gliding forward"))
-          (set! state (Test.assert-true &state (> @(Vector3.y &f-wing) 1.0)
-                        "Thin-plate patagium wing generates positive upward Newtonian aerodynamic lift"))
+                        "Anisotropic directional ratchet locks reverse slip while permitting forward glide"))
+          (set! state (Test.assert-true &state (> @(Vector3.y &f-foil) 1.0)
+                        "Thin-surface planar foil generates positive upward hydrodynamic/aerodynamic reaction"))
           (set! state (Test.assert-true &state
-                        (and @(PhoresyContact.adhered &phor) (> @(Vector3.x (PhoresyContact.pos &phor)) 0.15))
-                        "Galilean moving-capsule phoresy adheres & advects climber with host bone velocity"))))
+                        (and @(TetherContact.attached &teth) (> @(Vector3.x (TetherContact.pos &teth)) 0.15))
+                        "Galilean moving-capsule dynamic anchor attaches & advects node with anchor velocity"))))
 
       ;; -----------------------------------------------------------------------
-      ;; 4. Wolff's Law Stiffens Loaded Bone Compliance + Davis's Law Hypertrophy
+      ;; 4. `StructuralAdapt` Load-Driven Stiffness & Work-Driven Actuator Adaptation
       ;; -----------------------------------------------------------------------
-      (let [b-loaded   0.30
-            b-unloaded 0.30
-            m-grade    0.30]
+      (let [s-loaded   0.30
+            s-unloaded 0.30
+            a-grade    0.30]
         (do
           (for [st 0 40]
             (do
-              (set! b-loaded   (Mechanobio.wolff-step b-loaded   0.55 1.0 1.0 0.05))
-              (set! b-unloaded (Mechanobio.wolff-step b-unloaded 0.00 1.0 1.0 0.05))
-              (set! m-grade    (Mechanobio.davis-step m-grade    0.25 1.0 1.0 0.05))))
-          (let [comp-loaded   (Mechanobio.bone-compliance b-loaded   1.0)
-                comp-unloaded (Mechanobio.bone-compliance b-unloaded 1.0)]
+              (set! s-loaded   (StructuralAdapt.adapt-stiffness-step s-loaded   0.55 1.0 1.0 0.05))
+              (set! s-unloaded (StructuralAdapt.adapt-stiffness-step s-unloaded 0.00 1.0 1.0 0.05))
+              (set! a-grade    (StructuralAdapt.adapt-actuator-step  a-grade    0.25 1.0 1.0 0.05))))
+          (let [comp-loaded   (StructuralAdapt.structural-compliance s-loaded   1.0)
+                comp-unloaded (StructuralAdapt.structural-compliance s-unloaded 1.0)]
             (set! state (Test.assert-true &state
-                          (and (> b-loaded 0.85)
+                          (and (> s-loaded 0.85)
                                (and (< comp-loaded (* comp-unloaded 0.10))
-                                    (> m-grade 0.80)))
-                          "Wolff's Law calcifies loaded bone (>10x stiffer compliance) & Davis's Law hypertrophies muscle")))))
+                                    (> a-grade 0.80)))
+                          "StructuralAdapt reinforces loaded link stiffness (>10x lower compliance) & actuator capacity")))))
 
       ;; -----------------------------------------------------------------------
-      ;; 5. `EgoField3D` Sub-Voxel Hysteresis + 100% Wall Occlusion vs Doorway Flow
+      ;; 5. `EgoField3D` Sub-Voxel Hysteresis + 100% Wall Occlusion vs Aperture Flow
       ;; -----------------------------------------------------------------------
       (let [ego-sealed (EgoField3D.new 8 1.0 &(Vector3.init 0.0 0.0 0.0))
-            ego-door   (EgoField3D.new 8 1.0 &(Vector3.init 0.0 0.0 0.0))
+            ego-open   (EgoField3D.new 8 1.0 &(Vector3.init 0.0 0.0 0.0))
             sdf-sealed sealed-thin-wall-sdf
-            sdf-door   doorway-thin-wall-sdf]
+            sdf-open   aperture-thin-wall-sdf]
         (do
-          ;; Inject scent at `ix = 3` (`x = -0.5`, just West of the `x = 0.0` thin wall!), `iy = 4`, `iz = 3` (`z = -0.5`)
-          (EgoField3D.set-scent! &ego-sealed 3 4 3 1.25)
-          (EgoField3D.set-scent! &ego-door   3 4 3 1.25)
+          (EgoField3D.set-val! &ego-sealed 3 4 3 1.25)
+          (EgoField3D.set-val! &ego-open   3 4 3 1.25)
 
-          ;; Sub-voxel motion `0.45 m <= 0.72 m` hysteresis threshold must NOT shift lattice or blur peak!
           (let [shifted? (EgoField3D.update-anchor! &ego-sealed &(Vector3.init 0.45 -0.30 0.50))]
             (set! state (Test.assert-true &state
-                          (and (not shifted?) (approx= 1.25 (EgoField3D.get-scent &ego-sealed 3 4 3) 0.000000001))
+                          (and (not shifted?) (approx= 1.25 (EgoField3D.get-val &ego-sealed 3 4 3) 0.000000001))
                           "EgoField3D hysteresis anchor prevents sub-voxel shift & eliminates resampling blur")))
 
-          ;; Run 24 steps of 4-subsample SDF face-occluded 3D diffusion on both worlds!
           (for [st 0 24]
             (do
               (EgoField3D.diffuse-step! &ego-sealed &sdf-sealed 0.99 0.995)
-              (EgoField3D.diffuse-step! &ego-door   &sdf-door   0.99 0.995)))
+              (EgoField3D.diffuse-step! &ego-open   &sdf-open   0.99 0.995)))
 
-          ;; Sum total scent across the ENTIRE East room (`ix = 4..7`, `x > 0` behind the `x = 0` thin wall)!
           (let [east-sealed 0.0
-                east-door   0.0]
+                east-open   0.0]
             (do
               (for [iz 0 8]
                 (for [iy 0 8]
                   (for [ix 4 8]
                     (do
-                      (set! east-sealed (+ east-sealed (EgoField3D.get-scent &ego-sealed ix iy iz)))
-                      (set! east-door   (+ east-door   (EgoField3D.get-scent &ego-door   ix iy iz)))))))
+                      (set! east-sealed (+ east-sealed (EgoField3D.get-val &ego-sealed ix iy iz)))
+                      (set! east-open   (+ east-open   (EgoField3D.get-val &ego-open   ix iy iz)))))))
               (set! state (Test.assert-true &state (approx= 0.0 east-sealed 0.000000000001)
-                            "EgoField3D 4-subsample SDF conductance blocks 100.0% of scent across thin solid wall"))
-              (set! state (Test.assert-true &state (> east-door 0.05)
-                            "EgoField3D diffuses scent cleanly around open doorway into East room"))))))
+                            "EgoField3D 4-subsample SDF conductance blocks 100.0% of scalar flux across thin solid wall"))
+              (set! state (Test.assert-true &state (> east-open 0.05)
+                            "EgoField3D diffuses scalar field cleanly around open aperture into adjacent space"))))))
 
       ;; -----------------------------------------------------------------------
       ;; 6. Live Radeon RX 580 `WGPU.carp` Pipeline Compilation of All `BiomechWGSL` Shaders
@@ -281,7 +309,7 @@
             (set! state (Test.assert-true &state false "WGPU context creation on RX 580")))
         (Result.Success ctx)
           (let [sdf-hook @"
-fn bio_world_sdf(p: vec3<f32>) -> f32 {
+fn kin_world_sdf(p: vec3<f32>) -> f32 {
   return max(abs(p.x) - 0.22, -(p.z - 1.5));
 }
 "
